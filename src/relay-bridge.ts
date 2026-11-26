@@ -85,6 +85,8 @@ type Owner = {
   closeTimer: NodeJS.Timeout | null;
   /** Fast-load: URL patterns blocked on every tab of this chat (Bridge.setFastLoad), or null. */
   fastLoad: string[] | null;
+  /** Human-like pointer, key and scroll pacing on this chat's input (Bridge.setHumanInput); on by default. */
+  humanInput: boolean;
   /** Last lean snapshot this chat took, for Bridge.snapshot{diff}. */
   lastSnapshot: LeanNode[] | null;
   /** Recent network requests on this chat's tabs (Bridge.har), newest last, capped. */
@@ -579,6 +581,12 @@ export class ExtensionRelayBridge {
       }
       tab.attached = attached;
       void this.applyFastLoad(tabId); // new tab joins this chat's fast-load block list, if any
+      // An agent tab opens behind the user's (background), where Chrome reports it hidden, stops its
+      // animation frames and slows its timers to about one a second: Cloudflare challenges then spin
+      // forever and clicks wait for a paint that never comes. Playwright turns on focus emulation per
+      // page, but not with noDefaults, which playwright-mcp uses. One call makes the tab behave as if in
+      // front without moving the user's window (11-27: 4 of 4 fresh challenges cleared after it).
+      await this.execCdp(tabId, undefined, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
       return attached;
     })();
     tab.attaching = attaching;
@@ -782,7 +790,7 @@ export class ExtensionRelayBridge {
     const key = opts.key?.trim() || `claude-${crypto.randomBytes(3).toString("hex")}`;
     let owner = this.owners.get(key);
     if (!owner) {
-      owner = { key, title: key, color: GROUP_COLORS[this.nextColor++ % GROUP_COLORS.length], groupId: null, client: null, closeTimer: null, fastLoad: null, lastSnapshot: null, har: [], downloadDir: null, recording: null };
+      owner = { key, title: key, color: GROUP_COLORS[this.nextColor++ % GROUP_COLORS.length], groupId: null, client: null, closeTimer: null, fastLoad: null, humanInput: true, lastSnapshot: null, har: [], downloadDir: null, recording: null };
       this.owners.set(key, owner);
     }
     if (owner.closeTimer) {
@@ -920,7 +928,7 @@ export class ExtensionRelayBridge {
     if (request.method === "Page.bringToFront") return this.respond(client, request, {}); // see Target.activateTarget
     const target = route.child ? sessionId : undefined;
     // Moves the pointer along a human path (and paces keys and scrolls) before Playwright's own event.
-    await beforeInput(route.tabId, request.method, request.params ?? {}, !route.child, (method, params) => this.execCdp(route.tabId, target, method, params));
+    if (client.owner.humanInput) await beforeInput(route.tabId, request.method, request.params ?? {}, !route.child, (method, params) => this.execCdp(route.tabId, target, method, params));
     const result = await this.execCdp(route.tabId, target, request.method, request.params);
     this.respond(client, request, result);
   }
@@ -1140,6 +1148,13 @@ export class ExtensionRelayBridge {
           }),
         );
         this.respond(client, request, { blocked: patterns.length });
+        return;
+      }
+      case "Bridge.setHumanInput": {
+        // { enabled: boolean }. Off for this chat's tabs when speed matters more than looking human
+        // (a local dev server, an admin console): about 0.5 s back per click. Bot-scored sites want it on.
+        owner.humanInput = request.params?.enabled !== false;
+        this.respond(client, request, { humanInput: owner.humanInput });
         return;
       }
       case "Bridge.saveSecret": {

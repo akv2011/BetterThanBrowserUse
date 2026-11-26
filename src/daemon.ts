@@ -219,7 +219,7 @@ export async function startDaemon(opts: DaemonOptions) {
     if (!pipe) return null;
     let targetId: string;
     try {
-      ({ targetId } = (await pipe.send("Target.createTarget", { url: "chrome://version/", browserContextId: contextId }, undefined, 8_000)) as { targetId: string });
+      ({ targetId } = (await pipe.send("Target.createTarget", { url: "chrome://version/", browserContextId: contextId, background: true }, undefined, 8_000)) as { targetId: string });
     } catch (err) {
       openErrors.set(contextId, String(err));
       return null; // context is gone / tearing down; retry next time, do not cache
@@ -288,8 +288,8 @@ export async function startDaemon(opts: DaemonOptions) {
     const marker = `${LAUNCH_MARKER}${crypto.randomUUID()}</title>`;
     log.info(`opening a tab in profile "${wantDir}" by launch`);
     spawn(opts.pipe?.chromeBinary ?? CHROME_BIN, [`--user-data-dir=${opts.pipe?.userDataDir}`, `--profile-directory=${wantDir}`, marker], { detached: true, stdio: "ignore" }).unref();
-    for (let i = 0; i < 50; i++) {
-      await new Promise((r) => setTimeout(r, 200));
+    for (let i = 0; i < 200; i++) {
+      await new Promise((r) => setTimeout(r, 50)); // the fastest launch lands in about 0.2 s
       const tab = (await pipe.pageTargets()).find((p) => p.url === marker);
       if (tab?.browserContextId) {
         contextDirs.set(tab.browserContextId, wantPath);

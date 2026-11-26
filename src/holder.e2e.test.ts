@@ -41,7 +41,7 @@ beforeAll(async () => {
     chromeBinary: chromium.executablePath(),
     userDataDir: udd,
     socketPath: path.join(home, "chrome.sock"),
-    extraArgs: ["--headless=new", "about:blank"],
+    extraArgs: ["--headless=new"],
   });
 });
 
@@ -120,6 +120,10 @@ describe("holder: the daemon restarts, Chrome does not", () => {
     for (const p of procs.splice(0)) p.kill();
     await quitChrome();
     expect(holder.chromePid).toBeUndefined();
+    // A person reopens Chrome seconds after quitting it; by then the holder answers for the data dir.
+    const answering = () => { try { return fs.readlinkSync(path.join(udd, "SingletonSocket")).includes("cbb-singleton-"); } catch { return false; } };
+    for (let i = 0; i < 40 && !answering(); i++) await new Promise((r) => setTimeout(r, 100));
+    expect(answering(), "the holder answers Chrome's start check while Chrome is closed").toBe(true);
 
     // Stands in for the Dock icon: a normal Chrome on the same data dir, asked to open a page. A
     // Chrome that holds a data dir links SingletonLock to its own pid.
@@ -140,5 +144,8 @@ describe("holder: the daemon restarts, Chrome does not", () => {
     const args = execFileSync("ps", ["-o", "args=", "-p", String(holder.chromePid)], { encoding: "utf8" });
     expect(args).toContain("--remote-debugging-pipe");
     expect(args, "with the page the Dock's Chrome was asked to open").toContain(url);
+    const pid = holder.chromePid as number;
+    await new Promise((r) => setTimeout(r, 1_500));
+    expect(holder.chromePid, "and that Chrome keeps running").toBe(pid);
   }, 60_000);
 });

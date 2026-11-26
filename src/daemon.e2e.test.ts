@@ -235,6 +235,30 @@ describe("daemon end to end with real Playwright", () => {
     expect(await page.inputValue("#t")).toBe("hello");
   }, 60_000);
 
+  it("Bridge.setHumanInput off lands a click at once for this chat, and on paces it again", async () => {
+    const browser = await connect("E2E_HUMAN_OFF");
+    const page = await browser.contexts()[0].newPage();
+    await page.goto(stack.siteUrl);
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML("beforeend", '<button id=far style="position:absolute;left:600px;top:420px;width:120px;height:40px">far</button>');
+      const log: string[] = [];
+      for (const type of ["mousemove", "mousedown"]) document.addEventListener(type, (e) => e.isTrusted && log.push(type), true);
+      (window as unknown as { __log: string[] }).__log = log;
+    });
+    const movesBeforePress = async () => {
+      await page.evaluate(() => ((window as unknown as { __log: string[] }).__log.length = 0));
+      await page.mouse.move(40, 40);
+      await page.click("#far");
+      const log = await page.evaluate(() => (window as unknown as { __log: string[] }).__log);
+      return log.slice(0, log.lastIndexOf("mousedown")).filter((t) => t === "mousemove").length;
+    };
+    const cdp = await browser.contexts()[0].newCDPSession(page);
+    expect(await cdp.send("Bridge.setHumanInput" as "Network.enable", { enabled: false } as object)).toEqual({ humanInput: false });
+    expect(await movesBeforePress()).toBeLessThanOrEqual(2); // Playwright's own move, no path
+    await cdp.send("Bridge.setHumanInput" as "Network.enable", { enabled: true } as object);
+    expect(await movesBeforePress()).toBeGreaterThan(8);
+  }, 60_000);
+
   it("hides automation from the page when a script drives it with patchright-core", async () => {
     // Stock Playwright enables CDP Runtime, which pages detect (/leak counts error.name reads, Chrome 137+).
     // patchright-core never does; it must work through the relay, main-world evaluate included.

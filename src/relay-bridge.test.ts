@@ -145,7 +145,7 @@ describe("ExtensionRelayBridge", () => {
 
     const stolen = await b.send("Page.navigate", { url: "https://evil.test" }, aSession);
     expect(stolen?.error).toMatchObject({ code: -32001 });
-    expect(ext.commands("cdp")).toHaveLength(0);
+    expect(ext.commands("cdp").filter((c) => c.method === "Page.navigate")).toHaveLength(0);
     expect((await b.send("Target.attachToTarget", { targetId: "target-100" }))?.error).toBeTruthy();
 
     ext.handlers.onMessage(JSON.stringify({ type: "cdpEvent", tabId: 100, method: "Page.loadEventFired", params: {} }));
@@ -161,7 +161,7 @@ describe("ExtensionRelayBridge", () => {
     await a.send("Target.createTarget", { url: "https://a.test" });
     const session = (a.socket.events("Target.attachedToTarget")[0].params as { sessionId: string }).sessionId;
     const reply = await a.send("Page.navigate", { url: "https://x.test" }, session);
-    expect(ext.commands("cdp")[0]).toMatchObject({ tabId: 100, method: "Page.navigate" });
+    expect(ext.commands("cdp").find((c) => c.method === "Page.navigate")).toMatchObject({ tabId: 100 });
     expect(reply?.result).toMatchObject({ ok: true });
   });
 

@@ -21,6 +21,35 @@ let udd = "";
 let display: ChildProcess[] = [];
 const servers: ChildProcess[] = [];
 
+/** A raw CDP client on the bridge, as a script or playwright-mcp (noDefaults) sees it: it sends nothing extra. */
+async function rawClient(url: string) {
+  const ws = new WebSocket(url);
+  await new Promise((r, j) => ((ws.onopen = r), (ws.onerror = j)));
+  let seq = 0;
+  const pending = new Map<number, (v: { result?: Record<string, unknown> }) => void>();
+  let attached: (sessionId: string) => void = () => {};
+  ws.onmessage = (e) => {
+    const m = JSON.parse(String(e.data));
+    if (m.id) pending.get(m.id)?.(m);
+    if (m.method === "Target.attachedToTarget" && m.params.targetInfo.type === "page") attached(m.params.sessionId);
+  };
+  const send = (method: string, params = {}, sessionId?: string) =>
+    new Promise<{ result?: Record<string, unknown> }>((r) => {
+      pending.set(++seq, r);
+      ws.send(JSON.stringify({ id: seq, method, params, ...(sessionId ? { sessionId } : {}) }));
+    });
+  await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+  /** Open a tab and return its session. */
+  const open = async (url: string) => {
+    const session = new Promise<string>((r) => (attached = r));
+    await send("Target.createTarget", { url });
+    return session;
+  };
+  const evaluate = async (sessionId: string, expression: string) =>
+    ((await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId)).result as { result: { value: unknown } }).result.value;
+  return { send, open, evaluate, close: () => ws.close() };
+}
+
 const mcp = (name: string, client: string) => mcpClient(`ws://127.0.0.1:${daemon.port}/cdp/${name}?client=${client}`, servers);
 
 /** The profile directory the chat's current tab belongs to, read from chrome://version. */
@@ -118,31 +147,15 @@ describe("several profiles in one Chrome", () => {
   }, 60_000);
 
   it("opens an agent's tab behind the user's, and the agent can still click in it", async () => {
-    // The user's tab over raw CDP: Playwright turns on focus emulation, which reports every tab it
-    // drives as visible, so only an unemulated tab shows whether it is still in front.
-    const ws = new WebSocket(`ws://127.0.0.1:${daemon.port}/cdp/pw-a?client=USER_TAB`);
-    await new Promise((r, j) => ((ws.onopen = r), (ws.onerror = j)));
-    let seq = 0;
-    const pending = new Map<number, (v: { result?: Record<string, unknown> }) => void>();
-    let attached: (sessionId: string) => void = () => {};
-    ws.onmessage = (e) => {
-      const m = JSON.parse(String(e.data));
-      if (m.id) pending.get(m.id)?.(m);
-      if (m.method === "Target.attachedToTarget" && m.params.targetInfo.type === "page") attached(m.params.sessionId);
-    };
-    const send = (method: string, params = {}, sessionId?: string) =>
-      new Promise<{ result?: Record<string, unknown> }>((r) => {
-        pending.set(++seq, r);
-        ws.send(JSON.stringify({ id: seq, method, params, ...(sessionId ? { sessionId } : {}) }));
-      });
+    // The user's tab over raw CDP: the bridge (and Playwright) turn on focus emulation, which reports every
+    // tab they drive as visible, so only a tab with emulation turned back off shows whether it is in front.
+    const user = await rawClient(`ws://127.0.0.1:${daemon.port}/cdp/pw-a?client=USER_TAB`);
+    const raw = await rawClient(`ws://127.0.0.1:${daemon.port}/cdp/pw-a?client=RAW_AGENT`);
     const agent = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-a?client=AGENT_TAB`);
     try {
-      await send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
-      const session = new Promise<string>((r) => (attached = r));
-      await send("Target.createTarget", { url: "data:text/html,<title>user</title>" });
-      const userSession = await session;
-      const visible = async () =>
-        ((await send("Runtime.evaluate", { expression: "document.visibilityState", returnByValue: true }, userSession)).result as { result: { value: string } }).result.value;
+      const userSession = await user.open("data:text/html,<title>user</title>");
+      await user.send("Emulation.setFocusEmulationEnabled", { enabled: false }, userSession);
+      const visible = () => user.evaluate(userSession, "document.visibilityState");
       expect(await visible()).toBe("visible");
 
       // Before 11-10 the agent's tab opened in front: Chrome switched the user's window to it and, on
@@ -157,9 +170,19 @@ describe("several profiles in one Chrome", () => {
       // An agent's bringToFront would pull the window forward the same way, so it must not move the user.
       await page.bringToFront();
       expect(await visible()).toBe("visible");
+
+      // playwright-mcp connects with noDefaults, so Playwright never turns on focus emulation, and a tab
+      // behind the user's ran no animation frames and timers about once a second: Cloudflare spun 45 s
+      // (11-27). The bridge runs the agent's tab as if it were in front, still behind the user's.
+      const agentSession = await raw.open("data:text/html,<title>agent</title>");
+      const state = (await raw.evaluate(agentSession, "new Promise((r) => { let n = 0; const f = () => { n++; requestAnimationFrame(f); }; requestAnimationFrame(f); setTimeout(() => r({ v: document.visibilityState, focus: document.hasFocus(), frames: n }), 500); })")) as { v: string; focus: boolean; frames: number };
+      expect(state).toMatchObject({ v: "visible", focus: true });
+      expect(state.frames).toBeGreaterThan(10); // a hidden tab runs none
+      expect(await visible()).toBe("visible");
     } finally {
       await agent.close();
-      ws.close();
+      raw.close();
+      user.close();
     }
   }, 60_000);
 });
