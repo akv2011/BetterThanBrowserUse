@@ -11,6 +11,11 @@ or in-use context id as permanent.
 |---|---|---|
 | Chrome's own account sign-ins were lost in several profiles ("Verify it's you"; website cookies survived) after Chrome was reopened from the Dock on its first start after an auto-update; Chrome logged `token_service_table.cc Failed to decrypt token` | Not proven. The holder let a Chrome opened from the Dock run on the real profile for up to a second, then SIGTERMed it and relaunched. That killed start was the new Chrome version's first run | While its Chrome is closed the holder answers Chrome's own ProcessSingleton check (`SingletonSocket` and `SingletonCookie` in the data dir; Chromium `chrome/browser/process_singleton_posix.cc`). A Chrome opened any way sends `START\0cwd\0argv`, reads `ACK` and exits before it opens the profile, and the holder starts Chrome on the pipe at once. No `SingletonLock` is written: on macOS a lock makes Chrome forward a link's Apple event to that pid instead, so a link clicked in another app while Chrome is closed is not opened. The kill-and-relaunch path stays as a fallback, and Chrome's exit line now logs the signal. Test: `holder.e2e.test.ts` "starts Chrome itself when one is opened without the pipe" |
 
+- Corrected 2026-11-27: the holder's kill did not cause the sign-in loss. The same `Failed to decrypt token`
+  error hit every profile the first time it loaded under the new Chrome version, in Chrome runs the holder
+  started normally and never killed. The new version could not read account tokens the old one stored,
+  once per profile; re-verifying the account in each profile fixes it. The holder change still stands.
+
 ## Tabs left their chat's group (2026-10-25)
 
 | Symptom | Cause | Fix | Commit |
