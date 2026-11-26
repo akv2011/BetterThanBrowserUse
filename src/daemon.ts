@@ -152,6 +152,31 @@ class PipeBackend implements CdpExecBackend {
   }
 }
 
+/** A Keychain item's password (macOS `security`; -w prints only the password), or null. Never logged. A
+ *  Keychain prompt nobody answers would hang the agent's call, so it gives up after 10 s. */
+export const keychainRead = (service: string, account: string): Promise<string | null> =>
+  new Promise((resolve) => {
+    const p = spawn("/usr/bin/security", ["find-generic-password", "-s", service, "-a", account, "-w"], { stdio: ["ignore", "pipe", "ignore"] });
+    const timer = setTimeout(() => p.kill(), 10_000);
+    let out = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.on("close", (code) => { clearTimeout(timer); resolve(code === 0 ? out.replace(/\n$/, "") : null); });
+    p.on("error", () => { clearTimeout(timer); resolve(null); });
+  });
+
+/** Save a Keychain item, creating or updating it (-U). The value goes in on stdin through `security -i`,
+ *  never in the arguments, which any process can read in `ps`. */
+export const keychainWrite = (service: string, account: string, value: string): Promise<boolean> =>
+  new Promise((resolve) => {
+    if (/[\r\n]/.test(service + account + value)) return resolve(false); // one command per line
+    const quote = (v: string) => `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+    const p = spawn("/usr/bin/security", ["-i"], { stdio: ["pipe", "ignore", "ignore"] });
+    const timer = setTimeout(() => p.kill(), 10_000);
+    p.on("close", (code) => { clearTimeout(timer); resolve(code === 0); });
+    p.on("error", () => { clearTimeout(timer); resolve(false); });
+    p.stdin.end(`add-generic-password -s ${quote(service)} -a ${quote(account)} -U -w ${quote(value)}\n`);
+  });
+
 export async function startDaemon(opts: DaemonOptions) {
   const env = opts.env ?? process.env;
   const extensionOrigin = `chrome-extension://${extensionIdFromKey(readManifest(opts.extensionDir).key)}`;
@@ -444,26 +469,8 @@ export async function startDaemon(opts: DaemonOptions) {
         endedGroupTtlMs: opts.endedGroupTtlMs,
         timelineDir: path.join(bridgeHome(env), "timeline"),
         notify,
-        secretSource:
-          opts.secretSource ??
-          ((service: string, account: string) =>
-            // macOS Keychain; -w prints only the password. Never logged.
-            new Promise<string | null>((resolve) => {
-              const p = spawn("/usr/bin/security", ["find-generic-password", "-s", service, "-a", account, "-w"], { stdio: ["ignore", "pipe", "ignore"] });
-              let out = "";
-              p.stdout.on("data", (d) => (out += d));
-              p.on("close", (code) => resolve(code === 0 ? out.replace(/\n$/, "") : null));
-              p.on("error", () => resolve(null));
-            })),
-        secretSink:
-          opts.secretSink ??
-          ((service: string, account: string, value: string) =>
-            new Promise<boolean>((resolve) => {
-              // -U updates an existing item; -w takes the password so it is not in the arg list of ps.
-              const p = spawn("/usr/bin/security", ["add-generic-password", "-s", service, "-a", account, "-U", "-w", value], { stdio: "ignore" });
-              p.on("close", (code) => resolve(code === 0));
-              p.on("error", () => resolve(false));
-            })),
+        secretSource: opts.secretSource ?? keychainRead,
+        secretSink: opts.secretSink ?? keychainWrite,
         onStateChange: () => maybeUpdate(name),
         onNeedExtension: () => {
           const dir = profileDirForName(name, env);

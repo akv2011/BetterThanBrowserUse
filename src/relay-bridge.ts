@@ -912,7 +912,9 @@ export class ExtensionRelayBridge {
     // Bridge.* are the bridge's own methods, not Chrome's; serve them whether the agent calls them
     // from a page session or a browser session, rather than forwarding them to the tab.
     if (request.method.startsWith("Bridge.")) {
-      await this.handleBrowserScopedRequest(client, request);
+      // From a page's session, act on that page: a login popup's snapshot and typeSecret must not land in
+      // the chat's first tab.
+      await this.handleBrowserScopedRequest(client, request, this.tabForClientSession(client, request.sessionId as string)?.tabId);
       return;
     }
     if (client.owner.recording && request.method === "Page.navigate") {
@@ -933,8 +935,12 @@ export class ExtensionRelayBridge {
     this.respond(client, request, result);
   }
 
-  /** An attached tab this chat owns, for browser-scope calls that must run inside some tab. */
-  private async anyTabOf(client: CdpClientState): Promise<number> {
+  /** The tab a call should run in: the page whose session sent it, else an attached tab this chat owns. */
+  private async anyTabOf(client: CdpClientState, sessionTab?: number): Promise<number> {
+    if (sessionTab !== undefined && this.ownsTab(client, sessionTab)) {
+      await this.ensureTabAttached(sessionTab);
+      return sessionTab;
+    }
     const owned = [...this.tabs.keys()].filter((tabId) => this.ownsTab(client, tabId));
     const attached = owned.find((tabId) => this.tabs.get(tabId)?.attached);
     if (attached !== undefined) return attached;
@@ -947,7 +953,7 @@ export class ExtensionRelayBridge {
     this.respondError(client, request, `No target with given id found: ${String(targetId)}`, -32602);
   }
 
-  private async handleBrowserScopedRequest(client: CdpClientState, request: CdpRequest): Promise<void> {
+  private async handleBrowserScopedRequest(client: CdpClientState, request: CdpRequest, sessionTab?: number): Promise<void> {
     const owner = client.owner;
     switch (request.method) {
       case "Browser.getVersion": {
@@ -1119,13 +1125,13 @@ export class ExtensionRelayBridge {
       // chrome.debugger cannot reach; Network.* on one of this chat's tabs sees the same
       // profile-wide cookie jar.
       case "Storage.getCookies": {
-        const tabId = await this.anyTabOf(client);
+        const tabId = await this.anyTabOf(client, sessionTab);
         const result = (await this.execCdp(tabId, undefined, "Network.getAllCookies")) as { cookies?: unknown };
         this.respond(client, request, { cookies: result?.cookies ?? [] });
         return;
       }
       case "Storage.setCookies": {
-        const tabId = await this.anyTabOf(client);
+        const tabId = await this.anyTabOf(client, sessionTab);
         await this.execCdp(tabId, undefined, "Network.setCookies", { cookies: request.params?.cookies ?? [] });
         this.respond(client, request, {});
         return;
@@ -1201,7 +1207,7 @@ export class ExtensionRelayBridge {
           this.respondError(client, request, `no secret for service="${service}" account="${account}"`); // never echoes a value
           return;
         }
-        const tabId = await this.anyTabOf(client);
+        const tabId = await this.anyTabOf(client, sessionTab);
         await this.execCdp(tabId, undefined, "DOM.focus", { backendNodeId: id });
         await this.execCdp(tabId, undefined, "Input.insertText", { text: secret });
         this.respond(client, request, { typed: true });
@@ -1218,7 +1224,7 @@ export class ExtensionRelayBridge {
         const start = Date.now();
         let solved = false;
         if (until) {
-          const tabId = await this.anyTabOf(client).catch(() => null);
+          const tabId = await this.anyTabOf(client, sessionTab).catch(() => null);
           while (tabId !== null && Date.now() - start < timeoutMs) {
             await new Promise((r) => setTimeout(r, 500));
             const r = (await this.execCdp(tabId, undefined, "Runtime.evaluate", { expression: until, returnByValue: true }).catch(() => null)) as { result?: { value?: unknown } } | null;
@@ -1246,7 +1252,7 @@ export class ExtensionRelayBridge {
         }
         const dir = path.join(path.dirname(this.opts.timelineDir), "downloads", client.owner.key.replace(/[^a-z0-9_-]/gi, "-"));
         fs.mkdirSync(dir, { recursive: true });
-        const tabId = await this.anyTabOf(client);
+        const tabId = await this.anyTabOf(client, sessionTab);
         await this.execCdp(tabId, undefined, "Page.setDownloadBehavior", { behavior: "allow", downloadPath: dir }).catch(() => {});
         client.owner.downloadDir = dir;
         this.respond(client, request, { dir });
@@ -1288,7 +1294,7 @@ export class ExtensionRelayBridge {
         // Act on an element by its Bridge.snapshot id (backend DOM node): scroll it into view, wait
         // until it has a box, click/type/hover, then poll for a url or DOM change and report it.
         // { id, action?: "click"|"type"|"hover", text? }. Kills "clicked a stale/hidden element".
-        const tabId = await this.anyTabOf(client);
+        const tabId = await this.anyTabOf(client, sessionTab);
         const id = request.params?.id;
         const action = (request.params?.action as string) ?? "click";
         if (typeof id !== "number") {
@@ -1339,7 +1345,7 @@ export class ExtensionRelayBridge {
           this.respondError(client, request, `no recording named "${name}"`);
           return;
         }
-        const tabId = await this.anyTabOf(client);
+        const tabId = await this.anyTabOf(client, sessionTab);
         let done = 0;
         for (const step of steps) {
           if (step.type === "navigate") {
@@ -1362,7 +1368,7 @@ export class ExtensionRelayBridge {
         // A lean, interactive-only accessibility tree for this chat's active tab. { diff?: bool }
         // returns only what changed since the chat's last Bridge.snapshot. Far smaller than a full
         // page snapshot, so an agent spends fewer tokens per step.
-        const tabId = await this.anyTabOf(client);
+        const tabId = await this.anyTabOf(client, sessionTab);
         await this.execCdp(tabId, undefined, "Accessibility.enable").catch(() => {});
         const { nodes } = (await this.execCdp(tabId, undefined, "Accessibility.getFullAXTree")) as { nodes: AxNode[] };
         const lean = leanAxNodes(nodes);
@@ -1375,7 +1381,7 @@ export class ExtensionRelayBridge {
       case "Bridge.extract": {
         // Run an in-page expression and return its JSON value (awaits a promise), so an agent pulls
         // structured data instead of reading a whole snapshot. { expression }.
-        const tabId = await this.anyTabOf(client);
+        const tabId = await this.anyTabOf(client, sessionTab);
         const expression = String(request.params?.expression ?? "null");
         const r = (await this.execCdp(tabId, undefined, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })) as { result?: { value?: unknown }; exceptionDetails?: { exception?: { description?: string } } };
         if (r.exceptionDetails) {
@@ -1388,7 +1394,7 @@ export class ExtensionRelayBridge {
       case "Bridge.marks": {
         // Screenshot-friendly list of this tab's interactive elements with click coordinates, for
         // visual grounding when the AX names are thin. { screenshot?: true } adds a base64 png.
-        const tabId = await this.anyTabOf(client);
+        const tabId = await this.anyTabOf(client, sessionTab);
         await this.execCdp(tabId, undefined, "Accessibility.enable").catch(() => {});
         const { nodes } = (await this.execCdp(tabId, undefined, "Accessibility.getFullAXTree")) as { nodes: AxNode[] };
         const marks: Array<{ n: number; id: number; role: string; name: string; x: number; y: number }> = [];

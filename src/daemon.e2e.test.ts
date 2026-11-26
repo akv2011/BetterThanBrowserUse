@@ -193,6 +193,27 @@ describe("daemon end to end with real Playwright", () => {
     expect(JSON.stringify(saved) + JSON.stringify(typed)).not.toContain(value); // value never crossed the wire
   }, 60_000);
 
+  it("Bridge.snapshot and typeSecret act on the page whose session sent them, not the chat's first tab", async () => {
+    // A sign-in popup or a second tab: the secret must land in the page the agent is looking at.
+    const browser = await connect("E2E_SECOND_TAB");
+    const context = browser.contexts()[0];
+    const first = await context.newPage();
+    await first.goto(stack.siteUrl);
+    await first.evaluate(() => document.body.insertAdjacentHTML("beforeend", '<input aria-label="First field" id="f1">'));
+    const second = await context.newPage();
+    await second.goto(stack.siteUrl);
+    await second.evaluate(() => document.body.insertAdjacentHTML("beforeend", '<input aria-label="Popup password" id="pw">'));
+    const cdp = await context.newCDPSession(second);
+    const snap = (await cdp.send("Bridge.snapshot" as "Network.enable", {} as object)) as { nodes: Array<{ id: number; name: string }> };
+    const input = snap.nodes.find((n) => n.name === "Popup password");
+    expect(input, `snapshot names: ${snap.nodes.map((n) => n.name).join(", ")}`).toBeTruthy();
+    expect(snap.nodes.some((n) => n.name === "First field")).toBe(false);
+    await cdp.send("Bridge.saveSecret" as "Network.enable", { service: "cbb-test", account: "popup" } as object);
+    expect(await cdp.send("Bridge.typeSecret" as "Network.enable", { id: input!.id, service: "cbb-test", account: "popup" } as object)).toEqual({ typed: true });
+    expect((await second.inputValue("#pw")).length).toBeGreaterThanOrEqual(16);
+    expect(await first.inputValue("#f1")).toBe("");
+  }, 60_000);
+
   it("refuses CDP calls that would wipe the profile's logins or site data", async () => {
     const browser = await connect("E2E_WIPE");
     const context = browser.contexts()[0];
