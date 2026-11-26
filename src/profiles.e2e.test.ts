@@ -3,22 +3,22 @@
  * Target.createTarget finds a regular profile's context only while it is the last-used profile, so a
  * chat on the other profile must still get its tab, in the right profile, without a slow relaunch.
  * Headful because a headless Chrome never hands a second launch to the running one. On Linux without
- * a display it starts Xvfb and openbox.
+ * a display it starts Xvfb and openbox (testing/display.ts).
  */
-import { type ChildProcess, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startDaemon } from "./daemon.ts";
+import { ensureDisplay } from "./testing/display.ts";
 import { mcpClient } from "./testing/mcp-client.ts";
 
 let daemon: Awaited<ReturnType<typeof startDaemon>>;
 let home = "";
 let udd = "";
-let xvfb: ChildProcess | undefined;
-let wm: ChildProcess | undefined;
+let display: ChildProcess[] = [];
 const servers: ChildProcess[] = [];
 
 const mcp = (name: string, client: string) => mcpClient(`ws://127.0.0.1:${daemon.port}/cdp/${name}?client=${client}`, servers);
@@ -30,15 +30,7 @@ const profileOf = async (call: Awaited<ReturnType<typeof mcp>>): Promise<string>
 };
 
 beforeAll(async () => {
-  if (process.platform === "linux" && !process.env.DISPLAY) {
-    process.env.DISPLAY = `:${90 + Math.floor(Math.random() * 100)}`;
-    xvfb = spawn("Xvfb", [process.env.DISPLAY, "-screen", "0", "1280x800x24"], { stdio: "ignore" });
-    await new Promise((r) => setTimeout(r, 1_000));
-    // A window manager, so Chrome has an active window as on a desktop. Without one Chrome sees no
-    // activated window and opens every new tab in a new window, which hides focus bugs.
-    wm = spawn("openbox", [], { stdio: "ignore" });
-    await new Promise((r) => setTimeout(r, 500));
-  }
+  display = await ensureDisplay();
   home = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-prof-home-"));
   udd = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-prof-udd-"));
   fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify({ "pw-a": "Default", "pw-b": "Profile 2", "pw-c": "Profile 3", "pw-d": "Profile 4" }));
@@ -53,8 +45,7 @@ beforeAll(async () => {
 afterAll(async () => {
   for (const p of servers) p.kill();
   await daemon?.close();
-  wm?.kill();
-  xvfb?.kill();
+  for (const p of display) p.kill();
   fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   fs.rmSync(udd, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });

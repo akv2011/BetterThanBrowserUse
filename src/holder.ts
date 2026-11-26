@@ -13,9 +13,12 @@
  * Quitting Chrome leaves it closed: the holder stays up, removes the Chrome socket, and starts Chrome
  * again only when something connects to the launch socket (the daemon, when a chat needs a profile).
  * The holder outlives Chrome, so launchd never relaunches it. A Chrome opened any other way while
- * ours is closed (its Dock icon, a link from another app) is quit cleanly and reopened here.
+ * ours is closed (its Dock icon, a link from another app) finds the holder answering for Chrome on the
+ * data dir, hands over its command line and exits, and Chrome starts here. One that gets past that is
+ * quit cleanly and reopened here.
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -91,16 +94,82 @@ export function startHolder(opts: HolderOptions): {
   };
 
   const NUL = Buffer.from([0]);
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+  // Chrome's own check for a browser already running on a data dir (ProcessSingleton, Chromium
+  // chrome/browser/process_singleton_posix.cc): a starting Chrome connects to <dir>/SingletonSocket,
+  // sends "START\0<cwd>\0<argv...>" and exits when it reads "ACK". While our Chrome is closed the holder
+  // answers that check, so a Chrome opened from the Dock hands over its command line and exits before
+  // it opens the profile, and Chrome starts here at once. Until 11-27 that Chrome ran on the real
+  // profile for a second and was then quit and reopened (0.3 to 21 s; on 11-24 Chrome's account
+  // sign-ins were lost after one such start, the first on Chrome 158).
+  // No SingletonLock is written: with one, macOS Chrome sends a link's Apple event to the lock's pid
+  // in place of START. A link another app opens while Chrome is closed starts Chrome without the link,
+  // because the URL travels only in that Apple event.
+  const inDataDir = (name: string): string => path.join(opts.userDataDir, name);
+  let standIn: { server: net.Server; dir: string } | null = null;
+  const dropStandIn = (): void => {
+    if (!standIn) return;
+    const { server, dir } = standIn;
+    standIn = null;
+    server.close();
+    try {
+      // Only our own links: a Chrome that got past us has replaced them with its own.
+      if (fs.readlinkSync(inDataDir("SingletonSocket")) === path.join(dir, "SingletonSocket")) {
+        for (const name of ["SingletonSocket", "SingletonCookie"]) fs.unlinkSync(inDataDir(name));
+      }
+    } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  const standInForChrome = (): void => {
+    if (standIn || chrome || adopting || closing) return;
+    try {
+      // A lock whose process lives belongs to a running browser; leave its files alone.
+      if (alive(Number(/-(\d+)$/.exec(fs.readlinkSync(inDataDir("SingletonLock")))?.[1]))) return;
+    } catch {}
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-singleton-"));
+    const cookie = crypto.randomBytes(8).readBigUInt64BE().toString();
+    const server = net.createServer({ allowHalfOpen: true }, (sock) => {
+      const chunks: Buffer[] = [];
+      sock.on("error", () => {});
+      sock.on("data", (chunk: Buffer) => chunks.push(chunk));
+      sock.on("end", () => {
+        const [token, , , ...args] = Buffer.concat(chunks).toString("utf8").split("\0");
+        if (token !== "START" || standIn?.server !== server) return void sock.destroy();
+        sock.end("ACK");
+        log.info("a Chrome started without the pipe handed over its start; opening Chrome through the holder");
+        dropStandIn();
+        launch(["--restore-last-session", ...args.filter((arg) => !arg.startsWith("-") || arg.startsWith("--profile-directory="))]);
+      });
+    });
+    standIn = { server, dir };
+    fs.symlinkSync(cookie, path.join(dir, "SingletonCookie"));
+    server.on("error", (err) => {
+      log.warn(`cannot answer for Chrome on the data dir: ${String(err)}`);
+      if (standIn?.server === server) dropStandIn();
+    });
+    server.listen(path.join(dir, "SingletonSocket"), () => {
+      if (standIn?.server !== server) return; // dropped while it was starting
+      try {
+        for (const name of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) fs.rmSync(inDataDir(name), { force: true });
+        fs.symlinkSync(cookie, inDataDir("SingletonCookie"));
+        fs.symlinkSync(path.join(dir, "SingletonSocket"), inDataDir("SingletonSocket"));
+      } catch (err) {
+        log.warn(`cannot answer for Chrome on the data dir: ${String(err)}`);
+        dropStandIn();
+      }
+    });
+  };
 
   /** Start Chrome on the pipe and serve it on socketPath while it runs. No-op while it runs. */
   const launch = (extra: string[] = []): void => {
     if (chrome || adopting) return; // an adoption launches as soon as the other Chrome is gone
+    dropStandIn();
     const startedAt = Date.now();
-    const proc = spawn(
-      opts.chromeBinary,
-      ["--remote-debugging-pipe", `--user-data-dir=${opts.userDataDir}`, "--no-first-run", "--no-default-browser-check", ...extra, ...(opts.extraArgs ?? [])],
-      { stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"] },
-    );
+    // Unique: a handed-over start can repeat a URL of extraArgs, and headless Chrome exits 13
+    // (unsupported parameter) on a second URL.
+    const args = new Set(["--remote-debugging-pipe", `--user-data-dir=${opts.userDataDir}`, "--no-first-run", "--no-default-browser-check", ...extra, ...(opts.extraArgs ?? [])]);
+    const proc = spawn(opts.chromeBinary, [...args], { stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"] });
     chrome = proc;
     toChrome = proc.stdio[3] as NodeJS.WritableStream;
 
@@ -146,11 +215,11 @@ export function startHolder(opts: HolderOptions): {
     srv.listen(opts.socketPath, () => fs.chmodSync(opts.socketPath, 0o600));
     server = srv;
 
-    proc.on("exit", (code) => {
+    proc.on("exit", (code, signal) => {
       // A Chrome that quits within seconds of launch handed its window to a Chrome already running
       // on the same data dir without the pipe (opened from the Dock), which the bridge cannot drive.
       const why = !closing && Date.now() - startedAt < 5_000 ? "; another Chrome without the pipe holds the data dir (opened from the Dock?): quit it" : "";
-      log.warn(`Chrome exited (${code}); it stays closed until a chat or the launcher asks for it${why}`);
+      log.warn(`Chrome exited (${signal ?? code}); it stays closed until a chat or the launcher asks for it${why}`);
       client?.destroy();
       client = null;
       sessions.clear();
@@ -159,6 +228,7 @@ export function startHolder(opts: HolderOptions): {
         chrome = null;
         toChrome = null;
         server = null;
+        whileClosed(); // answer for Chrome at once: an update relaunch follows the exit within a second
       }
     });
     log.info(`Chrome ${proc.pid} on the pipe (${opts.userDataDir}); serving ${opts.socketPath}`);
@@ -172,11 +242,10 @@ export function startHolder(opts: HolderOptions): {
     sock.end();
   });
   launcher.listen(launchSocket, () => fs.chmodSync(launchSocket, 0o600));
-  if (opts.launchAtStart ?? true) launch();
 
-  // A Chrome opened any other way (its Dock icon, a link from another app, an update relaunch) has
-  // no pipe, so no agent could drive it, and it holds the data dir so ours cannot start. While ours is
-  // closed, look for one each second; quit it cleanly (SIGTERM saves the session, like Cmd+Q) and
+  // A Chrome that got past the stand-in (it was already starting when the holder began to answer)
+  // has no pipe, so no agent could drive it, and it holds the data dir so ours cannot start. While ours
+  // is closed, look for one each second; quit it cleanly (SIGTERM saves the session, like Cmd+Q) and
   // reopen Chrome here with its tabs brought back: its window closes and reopens within seconds.
   const ourDir = realpath(opts.userDataDir);
   const defaultIsOurs = realpath(DEFAULT_DIR) === ourDir;
@@ -192,23 +261,27 @@ export function startHolder(opts: HolderOptions): {
         const dir = /--user-data-dir=(\S+)/.exec(args)?.[1];
         return dir ? realpath(dir) === ourDir : defaultIsOurs; // never touch another data dir's Chrome
       });
-  const watcher = setInterval(() => {
+  function whileClosed(): void {
     if (chrome || adopting || closing) return;
     const pids = otherBrowsers();
-    if (!pids.length) return;
+    if (!pids.length) return standInForChrome();
     adopting = true;
+    dropStandIn();
     log.warn(`Chrome ${pids.join(",")} started without the pipe; quitting it to reopen it through the holder`);
     for (const pid of pids) try { process.kill(pid, "SIGTERM"); } catch {}
     const since = Date.now();
     const gone = setInterval(() => {
-      const alive = pids.some((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
-      if (alive && Date.now() - since < 20_000) return;
+      if (pids.some(alive) && Date.now() - since < 20_000) return;
       clearInterval(gone);
       adopting = false;
       launch(["--restore-last-session"]);
     }, 250);
-  }, 1_000);
+  }
+  const watcher = setInterval(whileClosed, 1_000);
   watcher.unref();
+  if (opts.launchAtStart ?? true) launch();
+  else whileClosed();
+  process.once("exit", dropStandIn);
 
   return {
     get chromePid() {
@@ -221,6 +294,7 @@ export function startHolder(opts: HolderOptions): {
     close: () => {
       closing = true;
       clearInterval(watcher);
+      dropStandIn();
       launcher.close();
       server?.close();
       chrome?.kill();

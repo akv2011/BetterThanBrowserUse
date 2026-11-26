@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,12 +6,23 @@ import { chromium } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startDaemon } from "./daemon.ts";
 import { startHolder } from "./holder.ts";
+import { ensureDisplay } from "./testing/display.ts";
 import { HEAP_SNAPSHOT_CODE, heapBytes, mcpClient } from "./testing/mcp-client.ts";
 
 let home = "";
 let udd = "";
 let holder: ReturnType<typeof startHolder>;
 const procs: ChildProcess[] = [];
+let display: ChildProcess[] = [];
+
+/** Quit the holder's Chrome as Cmd+Q would. A Chrome still starting up ignores SIGTERM, so ask again. */
+async function quitChrome(): Promise<void> {
+  const sock = path.join(home, "chrome.sock");
+  for (let i = 0; i < 80 && (holder.chromePid || fs.existsSync(sock)); i++) {
+    if (i % 8 === 0 && holder.chromePid) try { process.kill(holder.chromePid); } catch {}
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
 
 const daemonOn = (socketPath: string) =>
   startDaemon({
@@ -21,7 +32,8 @@ const daemonOn = (socketPath: string) =>
     pipe: { chromeBinary: chromium.executablePath(), userDataDir: udd, socketPath },
   });
 
-beforeAll(() => {
+beforeAll(async () => {
+  display = await ensureDisplay();
   home = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-holder-home-"));
   udd = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-holder-udd-"));
   fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify({ "pw-test": "Default" }));
@@ -34,7 +46,7 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-  for (const p of procs) p.kill();
+  for (const p of [...procs, ...display]) p.kill();
   holder?.close();
   // Chrome is still writing its profile while it exits; rmSync retries ENOTEMPTY.
   fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
@@ -69,8 +81,7 @@ describe("holder: the daemon restarts, Chrome does not", () => {
     const sock = path.join(home, "chrome.sock");
     const first = holder.chromePid as number;
     for (const p of procs.splice(0)) p.kill();
-    process.kill(first); // stands in for Cmd+Q
-    for (let i = 0; i < 40 && fs.existsSync(sock); i++) await new Promise((r) => setTimeout(r, 250));
+    await quitChrome();
     expect(fs.existsSync(sock), "the Chrome socket goes with Chrome").toBe(false);
     await new Promise((r) => setTimeout(r, 2_000));
     expect(holder.chromePid, "nothing reopens a quit Chrome on its own").toBeUndefined();
@@ -89,8 +100,7 @@ describe("holder: the daemon restarts, Chrome does not", () => {
   it("quits a Chrome started without the pipe and reopens it through the holder", async () => {
     const sock = path.join(home, "chrome.sock");
     for (const p of procs.splice(0)) p.kill();
-    process.kill(holder.chromePid as number);
-    for (let i = 0; i < 40 && fs.existsSync(sock); i++) await new Promise((r) => setTimeout(r, 250));
+    await quitChrome();
     expect(holder.chromePid).toBeUndefined();
 
     // Stands in for Chrome opened from the Dock: same binary and data dir, no pipe.
@@ -102,5 +112,33 @@ describe("holder: the daemon restarts, Chrome does not", () => {
     expect(holder.chromePid).not.toBe(stray.pid);
     for (let i = 0; i < 20 && !fs.existsSync(sock); i++) await new Promise((r) => setTimeout(r, 250));
     expect(fs.existsSync(sock)).toBe(true);
+  }, 60_000);
+
+  // Until 11-27 a Chrome opened from the Dock ran on the real profile for a second and was then quit
+  // and reopened. On 11-24 Chrome's account sign-ins were lost after one such start.
+  it("starts Chrome itself when one is opened without the pipe, before that one holds the profile", async () => {
+    for (const p of procs.splice(0)) p.kill();
+    await quitChrome();
+    expect(holder.chromePid).toBeUndefined();
+
+    // Stands in for the Dock icon: a normal Chrome on the same data dir, asked to open a page. A
+    // Chrome that holds a data dir links SingletonLock to its own pid.
+    const url = "data:text/html,<title>from-the-dock</title>";
+    const fromDock = spawn(chromium.executablePath(), [`--user-data-dir=${udd}`, "--no-first-run", url], { stdio: "ignore" });
+    let heldTheProfile = false;
+    const watch = setInterval(() => {
+      try {
+        if (fs.readlinkSync(path.join(udd, "SingletonLock")).endsWith(`-${fromDock.pid}`)) heldTheProfile = true;
+      } catch {}
+    }, 10);
+    await new Promise((r) => fromDock.on("exit", r));
+    clearInterval(watch);
+    expect(heldTheProfile, "the Chrome from the Dock left before it held the data dir").toBe(false);
+
+    for (let i = 0; i < 40 && !holder.chromePid; i++) await new Promise((r) => setTimeout(r, 250));
+    expect(holder.chromePid, "the holder opened Chrome on the pipe").toBeGreaterThan(0);
+    const args = execFileSync("ps", ["-o", "args=", "-p", String(holder.chromePid)], { encoding: "utf8" });
+    expect(args).toContain("--remote-debugging-pipe");
+    expect(args, "with the page the Dock's Chrome was asked to open").toContain(url);
   }, 60_000);
 });

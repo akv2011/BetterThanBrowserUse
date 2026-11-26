@@ -105,9 +105,11 @@ Across profiles: `cbb-fanout <name…> [--url <url>] -- "<expression>"` runs one
   with `bin/full-cdp.sh` (moves Chrome's data to `~/ChromeData` and symlinks the default path
   back, reversible with `--undo`). Because the holder owns Chrome separately from the daemon, a
   daemon update or crash never closes your browser. Quitting Chrome leaves it closed; the next
-  client that needs a profile starts it again. Open it any way you like (Dock, Spotlight, a link):
-  a Chrome started without the pipe while the holder's is closed is quit cleanly within a second
-  and reopened through the holder with its tabs restored. See
+  client that needs a profile starts it again. Open it any way you like (Dock, Spotlight): while
+  the holder's Chrome is closed, the holder answers Chrome's own "is a browser already running
+  here?" check, so the Chrome you opened hands over and exits before it touches the profile, and
+  the holder starts Chrome on the pipe with your tabs restored. A link clicked in another app while
+  Chrome is closed opens Chrome without that link. See
   [`docs/full-cdp.md`](docs/full-cdp.md).
 - **Extension.** Each profile loads the unpacked extension, which uses `chrome.debugger`. Chrome
   gives that an untrusted CDP session and refuses seven domains (DOMStorage, IndexedDB,
