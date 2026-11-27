@@ -143,6 +143,7 @@ describe("holder: the daemon restarts, Chrome does not", () => {
     expect(holder.chromePid, "the holder opened Chrome on the pipe").toBeGreaterThan(0);
     const args = execFileSync("ps", ["-o", "args=", "-p", String(holder.chromePid)], { encoding: "utf8" });
     expect(args).toContain("--remote-debugging-pipe");
+    expect(args, "on Chrome's one Keychain key, so a profile's first load keeps its cookies").toContain("--disable-features=KeychainKeyProviderUserDataDirProtection");
     expect(args, "with the page the Dock's Chrome was asked to open").toContain(url);
     const pid = holder.chromePid as number;
     await new Promise((r) => setTimeout(r, 1_500));

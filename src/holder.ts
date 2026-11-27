@@ -169,6 +169,13 @@ export function startHolder(opts: HolderOptions): {
     // Unique: a handed-over start can repeat a URL of extraArgs, and headless Chrome exits 13
     // (unsupported parameter) on a second URL.
     const args = new Set(["--remote-debugging-pipe", `--user-data-dir=${opts.userDataDir}`, "--no-first-run", "--no-default-browser-check", ...extra, ...(opts.extraArgs ?? [])]);
+    // Chrome 158 on macOS gives a non-default --user-data-dir its own encryption key
+    // (KeychainKeyProviderUserDataDirProtection), so each profile's first load under the holder deleted
+    // every cookie, saved password and Chrome sign-in stored under the old key (seen on 8
+    // profiles in one install). Keep Chrome on its one Keychain key. Chrome reads only the last --disable-features.
+    const disabled = [...args].filter((a) => a.startsWith("--disable-features=")).flatMap((a) => a.slice(19).split(","));
+    for (const a of [...args]) if (a.startsWith("--disable-features=")) args.delete(a);
+    args.add(`--disable-features=${[...new Set([...disabled, "KeychainKeyProviderUserDataDirProtection"])].join(",")}`);
     const proc = spawn(opts.chromeBinary, [...args], { stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"] });
     chrome = proc;
     toChrome = proc.stdio[3] as NodeJS.WritableStream;
