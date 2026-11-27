@@ -40,6 +40,24 @@ daemon per machine that holds a single extension socket per profile and serves C
 - Raw CDP clients (not Playwright): `Target.getTargets` lists only the tabs this chat has attached, so
   send `Target.setAutoAttach` first, as Playwright does.
 
+### Signing in and staying signed in
+
+- Sign in yourself; a login page is a step, not a blocker. Send these on the page's own CDP session
+  (`page.context().newCDPSession(page)`), so they act on that page, a sign-in popup included.
+- `Bridge.signIn { account?, service? }`: fills the username, types the saved password, presses Enter.
+  `account` defaults to the profile's email and `service` to the page's host without `www.`; on Google's
+  account chooser it picks the profile's account. It returns `{ signedIn, stopped }`, where `stopped` is
+  `null`, `"no-secret"` (save one first), `"otp"` or `"captcha"`. Only the last two need
+  `Bridge.requestHuman`.
+- `Bridge.saveSecret { service, account, value? }` stores a password in the Keychain (no value: a strong one is
+  generated for a sign-up); `Bridge.typeSecret { id, service, account }` types one into a snapshot element. Values
+  are never returned or logged. Name the service by the site's host without `www.`.
+- Calls that would sign the user out of a site in their real profile are refused: clearing every cookie,
+  deleting or expiring a site's cookies, clearing a site's `cookies`, `local_storage` or `indexeddb`. Cache
+  clears are fine, and a `localhost` dev server may be reset freely.
+- Input looks human by default (a curved pointer path, held presses and keys). `Bridge.setHumanInput
+  { enabled: false }` turns it off for your chat when speed matters more, about 0.5 s back per click.
+
 ### Without MCP (a script or a shell)
 
 The pw-* tools are one client of the daemon. Any CDP client on the same machine can drive a profile

@@ -25,13 +25,38 @@ import { beforeInput, forgetTab } from "./human-input.ts";
 
 const log = createLogger("bridge");
 
-/** Calls that log the user out of their real profile, whatever the agent meant: every site's cookies, or
- *  a site's data with its cookies. Playwright's context.clearCookies() is Storage.clearCookies. Clearing
- *  cache stays allowed: it loses no login and is how a cached bad response gets fixed. */
-const wipesLogins = (method: string, params?: Record<string, unknown>): boolean =>
-  method === "Storage.clearCookies" ||
-  method === "Network.clearBrowserCookies" ||
-  ((method === "Storage.clearDataForOrigin" || method === "Storage.clearDataForStorageKey") && /\b(all|cookies)\b/.test(String(params?.storageTypes ?? "")));
+/** A local dev server's host: no login of the user's lives there, so an agent may reset it. */
+const isLocalHost = (host: string): boolean => /^(localhost|127\.\d+\.\d+\.\d+|\[?::1\]?)$|\.localhost$/.test(host.replace(/^\./, "").toLowerCase());
+const hostOf = (urlOrDomain: unknown): string => {
+  const v = String(urlOrDomain ?? "");
+  try { return new URL(v).hostname; } catch { return v.replace(/^\./, "").split(/[/:]/)[0]; }
+};
+/** Storage types that hold a site's sign-in: cookies, and the stores Firebase, Supabase and Auth0 keep sessions in. */
+const LOGIN_STORES = /\b(all|cookies|local_storage|indexeddb|storage_buckets|shared_storage|websql|file_systems)\b/;
+
+/** Why a call would sign the user out of a site in their real profile, whatever the agent meant, or null. Every
+ *  site's cookies; one site's sign-in stores; deleting a cookie, or overwriting it with a past expiry (how a
+ *  cookie is deleted through setCookies; Playwright's clearCookies({ domain }) re-adds the matches with expires 0).
+ *  Playwright's context.clearCookies() with no filter is Storage.clearCookies. A local dev server (localhost, 127.x) is fair game. Clearing cache stays allowed: it loses
+ *  no login and is how a cached bad response gets fixed. */
+const wipesLogins = (method: string, params: Record<string, unknown> = {}): string | null => {
+  if (method === "Storage.clearCookies" || method === "Network.clearBrowserCookies") return "every site's cookies";
+  if (method === "Storage.clearDataForOrigin" || method === "Storage.clearDataForStorageKey") {
+    const where = hostOf(params.origin ?? params.storageKey);
+    return LOGIN_STORES.test(String(params.storageTypes ?? "")) && !isLocalHost(where) ? `the sign-in data of ${where}` : null;
+  }
+  if (method === "Network.deleteCookies") {
+    const where = hostOf(params.domain ?? params.url);
+    return isLocalHost(where) ? null : `the cookie "${String(params.name)}" of ${where || "a site"}`;
+  }
+  if (method === "Storage.setCookies" || method === "Network.setCookies" || method === "Network.setCookie") {
+    const cookies = (method === "Network.setCookie" ? [params] : ((params.cookies as Record<string, unknown>[] | undefined) ?? [])) as Record<string, unknown>[];
+    const now = Date.now() / 1000;
+    const expired = cookies.find((c) => typeof c.expires === "number" && c.expires >= 0 && c.expires < now && !isLocalHost(hostOf(c.domain ?? c.url)));
+    return expired ? `the cookie "${String(expired.name)}" of ${hostOf(expired.domain ?? expired.url)} (a past expiry deletes it)` : null;
+  }
+  return null;
+};
 
 const EXTENSION_COMMAND_TIMEOUT_MS = 15_000;
 /** Message traffic keeps the MV3 service worker alive; Chrome idles it after 30 s of silence. */
@@ -632,16 +657,35 @@ export class ExtensionRelayBridge {
   }
 
   /** Scroll an element into view, wait until it has a box, act, and poll for a url/DOM change. */
-  private async performAct(tabId: number, id: number, action: string, text: string | undefined): Promise<{ changed: boolean; navigated: boolean; url: string }> {
+  /** Type text into the focused element: key by key at a person's pace when `human`, else in one insertText
+   *  (also for long or multi-line text, where key-by-key would take minutes). Never logs the text. */
+  private async typeInto(tabId: number, text: string, human: boolean): Promise<void> {
     const exec = (method: string, params?: unknown) => this.execCdp(tabId, undefined, method, params);
+    if (!human || text.length > 200 || /[\r\n\t]/.test(text)) return void (await exec("Input.insertText", { text }));
+    for (const ch of text) {
+      for (const type of ["keyDown", "keyUp"] as const) {
+        const params = type === "keyDown" ? { type, text: ch, unmodifiedText: ch, key: ch } : { type, key: ch };
+        await beforeInput(tabId, "Input.dispatchKeyEvent", params, true, (m, p) => this.execCdp(tabId, undefined, m, p));
+        await exec("Input.dispatchKeyEvent", params);
+      }
+    }
+  }
+
+  private async performAct(tabId: number, id: number, action: string, text: string | undefined, human = true): Promise<{ changed: boolean; navigated: boolean; url: string }> {
+    const exec = (method: string, params?: unknown) => this.execCdp(tabId, undefined, method, params);
+    // Through the same human pacing as a Playwright click: a curved path in, a held press, paced keys.
+    const input = async (method: string, params: Record<string, unknown>) => {
+      if (human) await beforeInput(tabId, method, params, true, (m, p) => this.execCdp(tabId, undefined, m, p));
+      return exec(method, params);
+    };
     const read = async () =>
       ((await exec("Runtime.evaluate", { expression: "location.href + '\\u0000' + document.documentElement.outerHTML.length", returnByValue: true })) as { result?: { value?: string } }).result?.value ?? "";
     await exec("DOM.enable").catch(() => {});
-    await exec("DOM.scrollIntoViewIfNeeded", { backendNodeId: id }).catch(() => {});
+    await input("DOM.scrollIntoViewIfNeeded", { backendNodeId: id }).catch(() => {});
     const before = await read();
     if (action === "type") {
       await exec("DOM.focus", { backendNodeId: id });
-      await exec("Input.insertText", { text: String(text ?? "") });
+      await this.typeInto(tabId, String(text ?? ""), human);
     } else {
       let box: { model?: { content?: number[] } } | null = null;
       for (let i = 0; i < 10 && !box?.model?.content; i++) {
@@ -652,10 +696,10 @@ export class ExtensionRelayBridge {
       if (!q) throw new Error(`element ${id} never became actionable (no box)`);
       const cx = (q[0] + q[4]) / 2;
       const cy = (q[1] + q[5]) / 2;
-      await exec("Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy });
+      await input("Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy });
       if (action !== "hover") {
-        await exec("Input.dispatchMouseEvent", { type: "mousePressed", x: cx, y: cy, button: "left", clickCount: 1 });
-        await exec("Input.dispatchMouseEvent", { type: "mouseReleased", x: cx, y: cy, button: "left", clickCount: 1 });
+        await input("Input.dispatchMouseEvent", { type: "mousePressed", x: cx, y: cy, button: "left", clickCount: 1 });
+        await input("Input.dispatchMouseEvent", { type: "mouseReleased", x: cx, y: cy, button: "left", clickCount: 1 });
       }
     }
     let after = before;
@@ -894,8 +938,15 @@ export class ExtensionRelayBridge {
   private async handleCdpRequest(client: CdpClientState, request: CdpRequest): Promise<void> {
     try {
       await this.waitForExtension();
-      if (wipesLogins(request.method, request.params)) {
-        this.respondError(client, request, `${request.method} refused: it would log the user out of sites in their real browser profile`);
+      const wiped = wipesLogins(request.method, request.params);
+      if (wiped) {
+        this.respondError(
+          client,
+          request,
+          `${request.method} refused: it would delete ${wiped} and sign the user out in their real Chrome profile. To fix a cached ` +
+            `response use Network.clearBrowserCache or Storage.clearDataForOrigin with storageTypes "cache_storage,service_workers"; ` +
+            `a localhost dev server may be reset freely; to sign in as someone else, ask the user for another profile.`,
+        );
         return;
       }
       if (request.sessionId && this.browserSessions.get(request.sessionId) !== client) {
@@ -1209,8 +1260,77 @@ export class ExtensionRelayBridge {
         }
         const tabId = await this.anyTabOf(client, sessionTab);
         await this.execCdp(tabId, undefined, "DOM.focus", { backendNodeId: id });
-        await this.execCdp(tabId, undefined, "Input.insertText", { text: secret });
+        await this.typeInto(tabId, secret, owner.humanInput);
         this.respond(client, request, { typed: true });
+        return;
+      }
+      case "Bridge.signIn": {
+        // One call from a sign-in page back to signed in, with a saved secret. { account?, service? }: account
+        // defaults to the profile's email, service to the page's host without "www.". On Google's account chooser
+        // it picks the profile's account. Fills the username, types the saved password, presses Enter, and says
+        // where it stopped: null, "no-secret", "otp" (a one-time code is asked) or "captcha". The value is never
+        // returned or logged. Use Bridge.requestHuman only for "otp" or "captcha".
+        const tabId = await this.anyTabOf(client, sessionTab);
+        const evalValue = async (expression: string) =>
+          ((await this.execCdp(tabId, undefined, "Runtime.evaluate", { expression, returnByValue: true })) as { result?: { value?: unknown } }).result?.value;
+        const nodeOf = async (expression: string): Promise<number | null> => {
+          const r = (await this.execCdp(tabId, undefined, "Runtime.evaluate", { expression })) as { result?: { objectId?: string } };
+          if (!r.result?.objectId) return null;
+          const d = (await this.execCdp(tabId, undefined, "DOM.describeNode", { objectId: r.result.objectId })) as { node?: { backendNodeId?: number } };
+          return d.node?.backendNodeId ?? null;
+        };
+        const visible = "(e) => e.offsetParent !== null && !e.disabled";
+        const find = {
+          password: `[...document.querySelectorAll('input[type=password]')].find(${visible})`,
+          username: `[...document.querySelectorAll('input')].find((e) => (${visible})(e) && /^(email|text|tel)$/.test(e.type) && (/username|email/.test(e.autocomplete) || /user|email|login|identifier/i.test(e.name + ' ' + e.id)))`,
+          otp: `[...document.querySelectorAll('input')].find((e) => (${visible})(e) && (e.autocomplete === 'one-time-code' || /otp|totp|2fa|one.?time|verification.?code/i.test(e.name + ' ' + e.id + ' ' + (e.getAttribute('aria-label') || ''))))`,
+          captcha: `document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"]')`,
+        };
+        const waitFor = async (expression: string, ms: number) => {
+          for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 250))) if (await evalValue(`!!(${expression})`)) return true;
+          return false;
+        };
+        const enter = async (id: number) => {
+          await this.execCdp(tabId, undefined, "DOM.focus", { backendNodeId: id });
+          for (const type of ["keyDown", "keyUp"] as const) {
+            const params = { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, ...(type === "keyDown" ? { text: "\r" } : {}) };
+            if (owner.humanInput) await beforeInput(tabId, "Input.dispatchKeyEvent", params, true, (m, p) => this.execCdp(tabId, undefined, m, p));
+            await this.execCdp(tabId, undefined, "Input.dispatchKeyEvent", params);
+          }
+        };
+        await this.execCdp(tabId, undefined, "DOM.enable").catch(() => {});
+        const href = String(await evalValue("location.href"));
+        const account = String(request.params?.account ?? this.identity?.email ?? "");
+        const service = String(request.params?.service ?? new URL(href).hostname.replace(/^www\./, ""));
+        const done = async (stopped: string | null) =>
+          this.respond(client, request, { signedIn: stopped === null && !(await evalValue(`!!(${find.password})`)), stopped, url: String(await evalValue("location.href")), service, account });
+        if (new URL(href).hostname === "accounts.google.com" && account) {
+          const pick = await nodeOf(`[...document.querySelectorAll('[data-identifier],[data-email]')].find((e) => (e.dataset.identifier || e.dataset.email || '').toLowerCase() === ${JSON.stringify(account.toLowerCase())})`);
+          if (pick !== null) {
+            await this.performAct(tabId, pick, "click", undefined, owner.humanInput);
+            await waitFor(`!location.href.includes('accountchooser')`, 8_000);
+          }
+        }
+        if (await evalValue(`!!(${find.captcha})`)) return void (await done("captcha"));
+        let password = await nodeOf(find.password);
+        const username = await nodeOf(find.username);
+        if (password === null && username === null) return void (await done(null)); // no sign-in form here
+        if (username !== null && !(await evalValue(`(${find.username})?.value`))) await this.performAct(tabId, username, "type", account, owner.humanInput);
+        if (password === null && username !== null) {
+          await enter(username); // two-step forms ask for the password on the next screen
+          if (await waitFor(find.password, 10_000)) password = await nodeOf(find.password);
+        }
+        if (password === null) return void (await done((await evalValue(`!!(${find.otp})`)) ? "otp" : (await evalValue(`!!(${find.captcha})`)) ? "captcha" : null));
+        const secret = this.opts.secretSource ? await this.opts.secretSource(service, account).catch(() => null) : null;
+        if (!secret) {
+          this.respond(client, request, { signedIn: false, stopped: "no-secret", url: href, service, account, fix: `save it once with Bridge.saveSecret { service: "${service}", account: "${account}", value }` });
+          return;
+        }
+        await this.execCdp(tabId, undefined, "DOM.focus", { backendNodeId: password });
+        await this.typeInto(tabId, secret, owner.humanInput);
+        await enter(password);
+        await waitFor(`!(${find.password}) || (${find.otp})`, 10_000);
+        await done((await evalValue(`!!(${find.otp})`)) ? "otp" : (await evalValue(`!!(${find.captcha})`)) ? "captcha" : null);
         return;
       }
       case "Bridge.requestHuman": {
@@ -1303,7 +1423,7 @@ export class ExtensionRelayBridge {
         }
         let result: { changed: boolean; navigated: boolean; url: string };
         try {
-          result = await this.performAct(tabId, id, action, request.params?.text as string | undefined);
+          result = await this.performAct(tabId, id, action, request.params?.text as string | undefined, owner.humanInput);
         } catch (err) {
           this.respondError(client, request, `act failed: ${err instanceof Error ? err.message : String(err)}`);
           return;
@@ -1357,7 +1477,7 @@ export class ExtensionRelayBridge {
               this.respondError(client, request, `replay stuck: no "${step.name}" (${step.role}) on the page after ${done} steps`);
               return;
             }
-            await this.performAct(tabId, node.id, step.action, step.text);
+            await this.performAct(tabId, node.id, step.action, step.text, owner.humanInput);
           }
           done++;
         }

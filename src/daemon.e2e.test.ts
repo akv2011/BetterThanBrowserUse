@@ -214,6 +214,31 @@ describe("daemon end to end with real Playwright", () => {
     expect(await first.inputValue("#f1")).toBe("");
   }, 60_000);
 
+  it("Bridge.signIn signs back in with a saved secret, and says when one is missing", async () => {
+    const browser = await connect("E2E_SIGNIN");
+    const page = await browser.contexts()[0].newPage();
+    await page.goto(stack.siteUrl);
+    const form = () =>
+      page.evaluate(() => {
+        document.body.innerHTML = '<form><input name="username" autocomplete="username"><input type="password" name="password"><button>Sign in</button></form>';
+        document.querySelector("form")!.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const f = e.target as HTMLFormElement;
+          if ((f.username as HTMLInputElement).value === "alice" && (f.password as HTMLInputElement).value === "s3cr\"t pw") document.body.innerHTML = "<h1>Welcome alice</h1>";
+        });
+      });
+    await form();
+    const cdp = await browser.contexts()[0].newCDPSession(page);
+    const service = new URL(stack.siteUrl).hostname;
+    await cdp.send("Bridge.saveSecret" as "Network.enable", { service, account: "alice", value: 's3cr"t pw' } as object);
+    const ok = (await cdp.send("Bridge.signIn" as "Network.enable", { account: "alice" } as object)) as Record<string, unknown>;
+    expect(ok).toMatchObject({ signedIn: true, stopped: null, service, account: "alice" });
+    expect(await page.textContent("h1")).toBe("Welcome alice");
+    expect(JSON.stringify(ok)).not.toContain("s3cr");
+    await form();
+    expect(await cdp.send("Bridge.signIn" as "Network.enable", { account: "bob" } as object)).toMatchObject({ signedIn: false, stopped: "no-secret" });
+  }, 60_000);
+
   it("refuses CDP calls that would wipe the profile's logins or site data", async () => {
     const browser = await connect("E2E_WIPE");
     const context = browser.contexts()[0];
@@ -223,10 +248,26 @@ describe("daemon end to end with real Playwright", () => {
     // Playwright's clearCookies() clears the whole profile: every site the user is signed in to.
     await expect(context.clearCookies()).rejects.toThrow(/refused/);
     const cdp = await context.newCDPSession(page);
-    for (const method of ["Network.clearBrowserCookies", "Storage.clearDataForOrigin"]) {
-      await expect(cdp.send(method as "Network.enable", { origin: stack.siteUrl.slice(0, -1), storageTypes: "all" } as object)).rejects.toThrow(/refused/);
+    // With a filter Playwright deletes by re-adding the matching cookies with expires 0.
+    await cdp.send("Network.setCookie" as "Network.enable", { name: "SID", value: "x", domain: ".google.com", path: "/", expires: Date.now() / 1000 + 600 } as object);
+    await expect(context.clearCookies({ domain: ".google.com" })).rejects.toThrow(/refused/);
+    const refused = [
+      ["Network.clearBrowserCookies", {}],
+      ["Storage.clearDataForOrigin", { origin: "https://accounts.google.com", storageTypes: "all" }],
+      ["Storage.clearDataForOrigin", { origin: "https://app.example.com", storageTypes: "local_storage,indexeddb" }],
+      ["Network.deleteCookies", { name: "SID", domain: ".google.com" }],
+      ["Network.setCookie", { name: "SID", value: "", domain: ".google.com", expires: 1 }],
+      ["Storage.setCookies", { cookies: [{ name: "session", value: "", domain: "github.com", path: "/", expires: 1 }] }],
+    ] as const;
+    for (const [method, params] of refused) {
+      await expect(cdp.send(method as "Network.enable", params as object), method).rejects.toThrow(/refused.*sign the user out.*clearBrowserCache/);
     }
+    // Still allowed: cache, a future cookie, and resetting a local dev server (stack.siteUrl is 127.0.0.1).
+    await cdp.send("Network.clearBrowserCache" as "Network.enable");
+    await cdp.send("Network.setCookie" as "Network.enable", { name: "pref", value: "1", url: stack.siteUrl, expires: Date.now() / 1000 + 600 } as object);
     expect(await page.evaluate(() => document.cookie)).toContain("login=kept");
+    await cdp.send("Network.deleteCookies" as "Network.enable", { name: "login", url: stack.siteUrl } as object);
+    expect(await page.evaluate(() => document.cookie)).not.toContain("login=kept");
   }, 60_000);
 
   it("moves, clicks and types like a person, not like a script", async () => {
@@ -238,7 +279,7 @@ describe("daemon end to end with real Playwright", () => {
     await page.evaluate(() => {
       document.body.insertAdjacentHTML("beforeend", '<button id=far style="position:absolute;left:600px;top:420px;width:120px;height:40px">far</button><input id=t>');
       const log: Array<{ type: string; x: number; y: number; t: number }> = [];
-      for (const type of ["mousemove", "mousedown", "mouseup", "keydown"])
+      for (const type of ["mousemove", "mousedown", "mouseup", "keydown", "keyup"])
         document.addEventListener(type, (e) => { if (e.isTrusted) log.push({ type, x: (e as MouseEvent).clientX ?? 0, y: (e as MouseEvent).clientY ?? 0, t: performance.now() }); }, true);
       (window as unknown as { __log: typeof log }).__log = log;
     });
@@ -253,7 +294,34 @@ describe("daemon end to end with real Playwright", () => {
     expect(up.t - log[down].t).toBeGreaterThanOrEqual(50); // a held press
     const keys = log.filter((e) => e.type === "keydown").map((e) => e.t);
     expect(Math.min(...keys.slice(1).map((t, i) => t - keys[i]))).toBeGreaterThanOrEqual(20); // paced typing
+    const ups = log.filter((e) => e.type === "keyup").map((e) => e.t);
+    expect(Math.min(...ups.map((t, i) => t - keys[i]))).toBeGreaterThanOrEqual(50); // each key held, as people do (a script: ~2 ms)
     expect(await page.inputValue("#t")).toBe("hello");
+  }, 60_000);
+
+  it("Bridge.act clicks and types like a person too", async () => {
+    const browser = await connect("E2E_ACT_HUMAN");
+    const page = await browser.contexts()[0].newPage();
+    await page.goto(stack.siteUrl);
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML("beforeend", '<button style="position:absolute;left:600px;top:420px;width:120px;height:40px">Far</button><input aria-label="Name">');
+      const log: Array<{ type: string; t: number }> = [];
+      for (const type of ["mousemove", "mousedown", "mouseup", "keydown", "keyup"]) document.addEventListener(type, (e) => e.isTrusted && log.push({ type, t: performance.now() }), true);
+      (window as unknown as { __log: typeof log }).__log = log;
+    });
+    const cdp = await browser.contexts()[0].newCDPSession(page);
+    const snap = (await cdp.send("Bridge.snapshot" as "Network.enable", {} as object)) as { nodes: Array<{ id: number; name: string }> };
+    await cdp.send("Bridge.act" as "Network.enable", { id: snap.nodes.find((n) => n.name === "Far")!.id, action: "click" } as object);
+    await cdp.send("Bridge.act" as "Network.enable", { id: snap.nodes.find((n) => n.name === "Name")!.id, action: "type", text: "abc" } as object);
+    const log = await page.evaluate(() => (window as unknown as { __log: Array<{ type: string; t: number }> }).__log);
+    const down = log.findIndex((e) => e.type === "mousedown");
+    expect(log.slice(0, down).filter((e) => e.type === "mousemove").length).toBeGreaterThan(8); // a path, not a jump
+    expect(log.find((e) => e.type === "mouseup")!.t - log[down].t).toBeGreaterThanOrEqual(50);
+    const keys = log.filter((e) => e.type === "keydown").map((e) => e.t);
+    const ups = log.filter((e) => e.type === "keyup").map((e) => e.t);
+    expect(keys).toHaveLength(3);
+    expect(Math.min(...ups.map((t, i) => t - keys[i]))).toBeGreaterThanOrEqual(50);
+    expect(await page.inputValue("input")).toBe("abc");
   }, 60_000);
 
   it("Bridge.setHumanInput off lands a click at once for this chat, and on paces it again", async () => {

@@ -78,7 +78,7 @@ export async function startStack() {
     env: { ...process.env, CBB_HOME: home, CBB_CHROME_DIR: path.join(home, "chrome") },
     openProfile: (dir) => opened.push(dir),
     notify: (m) => notifications.push(m),
-    secretSource: async (service, account) => secretStore.get(`${service}:${account}`) ?? `secret-${account}`,
+    secretSource: async (service, account) => secretStore.get(`${service}:${account}`) ?? null, // like the Keychain: nothing saved, nothing typed
     secretSink: async (service, account, value) => { secretStore.set(`${service}:${account}`, value); return true; },
     extensionWaitMs: 3000,
   });

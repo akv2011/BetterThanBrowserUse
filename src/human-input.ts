@@ -18,7 +18,7 @@ type Send = (method: string, params: JsonObject) => Promise<unknown>
 /** On unless CBB_HUMAN_INPUT is 0/false/off/no (read per input, so it applies without a restart). */
 const humanInputEnabled = () => !/^(0|false|off|no)$/i.test(process.env.CBB_HUMAN_INPUT?.trim() ?? "")
 
-type TabState = { pointer?: Point; aim?: Point & { dx: number; dy: number }; arrivedAt: number; pressedAt?: number; lastKeyAt: number; queue: Promise<void> }
+type TabState = { pointer?: Point; aim?: Point & { dx: number; dy: number }; arrivedAt: number; pressedAt?: number; lastKeyAt: number; keyDownAt?: number; queue: Promise<void> }
 const tabs = new Map<number, TabState>()
 
 function state(tabId: number): TabState {
@@ -269,8 +269,15 @@ async function pace(gap: number, sendSample: () => Promise<unknown>) {
 }
 
 async function paceKey(tab: TabState, params: JsonObject) {
+  if (params.type === "keyUp") {
+    // People hold a key about 80-140 ms; a script releases it about 2 ms after the press (11-27 measurement).
+    if (tab.keyDownAt) await sleep(random(70, 140) - (Date.now() - tab.keyDownAt))
+    tab.keyDownAt = undefined
+    return
+  }
   if (params.type !== "keyDown" && params.type !== "rawKeyDown") return
   const gap = random(30, 110) - (Date.now() - tab.lastKeyAt)
   if (gap > 0 && tab.lastKeyAt > 0 && Date.now() - tab.lastKeyAt < 1000) await sleep(gap)
   tab.lastKeyAt = Date.now()
+  tab.keyDownAt = tab.lastKeyAt
 }
