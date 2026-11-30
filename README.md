@@ -54,7 +54,9 @@ daemon per machine that holds a single extension socket per profile and serves C
   are never returned or logged. Name the service by the site's host without `www.`.
 - Calls that would sign the user out of a site in their real profile are refused: clearing every cookie,
   deleting or expiring a site's cookies, clearing a site's `cookies`, `local_storage` or `indexeddb`. Cache
-  clears are fine, and a `localhost` dev server may be reset freely.
+  clears are fine, a `localhost` dev server may be reset freely, and Cloudflare's own cookies (`cf_clearance`,
+  `__cf_bm`, `_cfuvid`, `cf_chl_*`) may be deleted to start a fresh Cloudflare session on a site that has
+  blocked the current one.
 - A Cloudflare check ("Just a moment", Turnstile) usually clears by itself in your tab within about 45 s: wait,
   do not reload. If it loops, send `Bridge.clearChallenge { url, timeoutMs? }`: the bridge opens the url in a
   background tab no client sees, with nothing attached that a page can detect, waits until that tab shows the

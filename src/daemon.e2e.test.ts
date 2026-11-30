@@ -266,6 +266,12 @@ describe("daemon end to end with real Playwright", () => {
     await cdp.send("Network.clearBrowserCache" as "Network.enable");
     await cdp.send("Network.setCookie" as "Network.enable", { name: "pref", value: "1", url: stack.siteUrl, expires: Date.now() / 1000 + 600 } as object);
     expect(await page.evaluate(() => document.cookie)).toContain("login=kept");
+    // Cloudflare's own cookies are challenge state, not a sign-in: deleting them starts a fresh Cloudflare session.
+    await cdp.send("Network.setCookie" as "Network.enable", { name: "cf_clearance", value: "x", domain: ".scribblehub.com", path: "/", expires: Date.now() / 1000 + 600 } as object);
+    await cdp.send("Network.deleteCookies" as "Network.enable", { name: "cf_clearance", domain: ".scribblehub.com" } as object);
+    await cdp.send("Network.deleteCookies" as "Network.enable", { name: "__cf_bm", domain: ".scribblehub.com" } as object);
+    const { cookies: left } = (await cdp.send("Network.getCookies" as "Network.enable", { urls: ["https://www.scribblehub.com/"] } as object)) as { cookies: Array<{ name: string }> };
+    expect(left.some((c) => c.name === "cf_clearance")).toBe(false);
     await cdp.send("Network.deleteCookies" as "Network.enable", { name: "login", url: stack.siteUrl } as object);
     expect(await page.evaluate(() => document.cookie)).not.toContain("login=kept");
   }, 60_000);

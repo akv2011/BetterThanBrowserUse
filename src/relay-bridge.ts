@@ -31,6 +31,10 @@ const hostOf = (urlOrDomain: unknown): string => {
   const v = String(urlOrDomain ?? "");
   try { return new URL(v).hostname; } catch { return v.replace(/^\./, "").split(/[/:]/)[0]; }
 };
+/** Cloudflare's own cookies: challenge and bot-score state, never a sign-in. Deleting them starts a fresh Cloudflare
+ *  session on that site (a new check), the way out of a session Cloudflare has blocked while a fresh browser on the
+ *  same IP still loads the site. */
+const CLOUDFLARE_COOKIE = /^(cf_clearance|__cf_bm|_cfuvid|__cflb|cf_ob_info|cf_use_ob|cf_chl_.*)$/;
 /** Storage types that hold a site's sign-in: cookies, and the stores Firebase, Supabase and Auth0 keep sessions in. */
 const LOGIN_STORES = /\b(all|cookies|local_storage|indexeddb|storage_buckets|shared_storage|websql|file_systems)\b/;
 
@@ -47,12 +51,12 @@ const wipesLogins = (method: string, params: Record<string, unknown> = {}): stri
   }
   if (method === "Network.deleteCookies") {
     const where = hostOf(params.domain ?? params.url);
-    return isLocalHost(where) ? null : `the cookie "${String(params.name)}" of ${where || "a site"}`;
+    return isLocalHost(where) || CLOUDFLARE_COOKIE.test(String(params.name)) ? null : `the cookie "${String(params.name)}" of ${where || "a site"}`;
   }
   if (method === "Storage.setCookies" || method === "Network.setCookies" || method === "Network.setCookie") {
     const cookies = (method === "Network.setCookie" ? [params] : ((params.cookies as Record<string, unknown>[] | undefined) ?? [])) as Record<string, unknown>[];
     const now = Date.now() / 1000;
-    const expired = cookies.find((c) => typeof c.expires === "number" && c.expires >= 0 && c.expires < now && !isLocalHost(hostOf(c.domain ?? c.url)));
+    const expired = cookies.find((c) => typeof c.expires === "number" && c.expires >= 0 && c.expires < now && !isLocalHost(hostOf(c.domain ?? c.url)) && !CLOUDFLARE_COOKIE.test(String(c.name)));
     return expired ? `the cookie "${String(expired.name)}" of ${hostOf(expired.domain ?? expired.url)} (a past expiry deletes it)` : null;
   }
   return null;
@@ -950,7 +954,8 @@ export class ExtensionRelayBridge {
           request,
           `${request.method} refused: it would delete ${wiped} and sign the user out in their real Chrome profile. To fix a cached ` +
             `response use Network.clearBrowserCache or Storage.clearDataForOrigin with storageTypes "cache_storage,service_workers"; ` +
-            `a localhost dev server may be reset freely; to sign in as someone else, ask the user for another profile.`,
+            `a localhost dev server may be reset freely; Cloudflare's own cookies (cf_clearance, __cf_bm, _cfuvid) may be deleted ` +
+            `to start a fresh Cloudflare session; to sign in as someone else, ask the user for another profile.`,
         );
         return;
       }
