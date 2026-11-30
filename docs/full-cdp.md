@@ -65,3 +65,24 @@ well as for agents.
   `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --user-data-dir=$HOME/ChromeData --profile-directory="Profile N" <url>`,
   wait about 25 s, then read `cf_clearance` with `context.cookies(url)` without attaching to that tab.
   Automated tabs then load the site on that cookie.
+
+### How a Cloudflare check clears by itself through the bridge, in order
+
+0. **Keep both holder flags:** `--disable-blink-features=AutomationControlled`, and
+   `--disable-features=KeychainKeyProviderUserDataDirProtection` (on Chrome 158+ without it each profile's first
+   load under a non-default data dir deletes its cookies, `cf_clearance` and logins included). Use a real, aged,
+   signed-in profile. Never put a second Chrome, a temp profile, a proxy or `--remote-debugging-port` in front of
+   the challenge.
+1. **The agent's own tab.** The relay turns on focus emulation in every agent tab, so a tab behind the user's is not
+   hidden or throttled. In a test, 4 of 4 fresh challenges cleared in 8 to 38 s with no click and without moving
+   the user's window. Wait up to about 45 s; do not reload. Where stock Playwright still loops (its Runtime.enable
+   leak), a patchright-core client may clear.
+2. **A plain tab, when the agent tab loops.** Run Chrome's command line with a marker on the URL
+   (`"<url>?plainclear=1"`, with `--user-data-dir` and `--profile-directory`). A running Chrome opens it as a normal
+   tab with no CDP attached; a closed one is started by the holder with that URL. The tab comes to the front, so use
+   it only after step 1 fails. Never attach to it: poll `cf_clearance` with `context.cookies(url)` from your own
+   tab and its title with `osascript`; on success, or after a 90 s budget, close only the tabs carrying the marker.
+   One crawler using this cleared 234 checks with 2 failures in a day, most in about 4 s. `cf_clearance` is bound
+   to the IP that earned it.
+3. **Fallback after repeated failures:** search for the site's name, click the real result, and click the checkbox
+   if one shows. Never a CAPTCHA-solving service.
