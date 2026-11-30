@@ -47,7 +47,7 @@ const challenge = http.createServer((req, res) => {
       for (let i = 0; i < 5; i++) console.debug(new Probe("x"));
       const why = document.visibilityState !== "visible" ? "hidden" : frames < 5 ? "no frames" : reads > 7 ? "devtools seen" : "";
       if (why) return void (document.title = "stuck: " + why);
-      document.cookie = "cf_clearance=c" + Date.now() + "; path=/; max-age=600";
+      document.cookie = "cf_clearance=c" + Date.now() + "; path=" + location.pathname + "; max-age=600"; // per page: each path is a fresh check
       setTimeout(() => location.reload(), 1500); // Cloudflare sets the cookie, then redirects to the page a moment later
     }, 800);
   </script>`);
@@ -235,6 +235,18 @@ describe("several profiles in one Chrome", () => {
       const boxed = (await cdp.send("Bridge.clearChallenge" as "Browser.getVersion", { url: boxUrl, timeoutMs: 40_000 } as object)) as Record<string, unknown>;
       expect(boxed, JSON.stringify(boxed)).toMatchObject({ cleared: true, newClearance: true, title: "Real page", clicks: 1 });
       expect(await visible(), "still behind the user's tab").toBe("visible");
+
+      // Chrome makes a background tab only in the last-used profile; with another profile in use, the clear reuses its
+      // parked tab instead of being refused (11-30: refused twice in 10 minutes while the user worked in another profile).
+      const other = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-b?client=OTHER_PROFILE`);
+      try {
+        await (await other.contexts()[0].newPage()).goto("data:text/html,<title>other profile</title>");
+        const fresh = `http://127.0.0.1:${(challenge.address() as { port: number }).port}/novel/3`;
+        const again = (await cdp.send("Bridge.clearChallenge" as "Browser.getVersion", { url: fresh, timeoutMs: 20_000 } as object)) as Record<string, unknown>;
+        expect(again, JSON.stringify(again)).toMatchObject({ cleared: true, newClearance: true, title: "Real page" });
+      } finally {
+        await other.close();
+      }
     } finally {
       await agent.close();
       raw.close();

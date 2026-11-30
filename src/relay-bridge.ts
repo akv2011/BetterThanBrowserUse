@@ -293,6 +293,8 @@ export class ExtensionRelayBridge {
   // ---------------------------------------------------------------------
 
   private cdpBackend: CdpExecBackend | null = null;
+  /** Bridge.clearChallenge's parked tab: created once, reused for every clear, closed after 10 idle minutes. */
+  private quiet: { tabId: number | null; idle: NodeJS.Timeout | null; queue: Promise<unknown> } = { tabId: null, idle: null, queue: Promise.resolve() };
 
   /** Route attach/detach/CDP through the trusted pipe instead of the extension's chrome.debugger. */
   setCdpBackend(backend: CdpExecBackend): void {
@@ -1344,22 +1346,36 @@ export class ExtensionRelayBridge {
         if (!/^https?:\/\//.test(url)) return void this.respondError(client, request, "url (http or https) is required", -32602);
         const timeoutMs = Math.min(Number(request.params?.timeoutMs) || 90_000, 180_000);
         const started = Date.now();
-        const created = (await this.callExtension({ type: "createTab", url: "about:blank", title: "cf-clear", color: "grey", noLaunch: true }).catch((err: unknown) => ({ error: String(err) }))) as
-          | { tabId?: unknown; groupId?: unknown; targetId?: unknown; error?: string }
-          | null;
-        if (typeof created?.tabId !== "number") {
-          // Chrome takes a background tab only into the last-used profile; the other way in raises Chrome.
-          this.respond(client, request, { cleared: false, newClearance: false, ms: Date.now() - started, title: "", reason: `no background tab in this profile right now (${created?.error ?? "no tab"}); retry, or open it yourself` });
-          return;
+        // One clear at a time per profile: they share the parked tab.
+        const turn = this.quiet.queue.then(() => undefined);
+        let release: () => void = () => {};
+        this.quiet.queue = turn.then(() => new Promise<void>((r) => (release = r)));
+        await turn;
+        if (this.quiet.idle) clearTimeout(this.quiet.idle);
+        // Reuse the parked tab: navigating a tab works in any profile, but Chrome creates a background tab only in the
+        // last-used profile, so while the user works in another profile a new one is refused (11-30, 2 refusals in 10 min).
+        let tabId = this.quiet.tabId !== null && this.tabs.has(this.quiet.tabId) ? this.quiet.tabId : null;
+        if (tabId === null) {
+          const created = (await this.callExtension({ type: "createTab", url: "about:blank", title: "cf-clear", color: "grey", noLaunch: true }).catch((err: unknown) => ({ error: String(err) }))) as
+            | { tabId?: unknown; groupId?: unknown; targetId?: unknown; error?: string }
+            | null;
+          if (typeof created?.tabId !== "number") {
+            release();
+            // Chrome takes a background tab only into the last-used profile; the other way in raises Chrome.
+            this.respond(client, request, { cleared: false, newClearance: false, ms: Date.now() - started, title: "", reason: `no background tab in this profile right now (${created?.error ?? "no tab"}); retry, or open it yourself` });
+            return;
+          }
+          tabId = created.tabId;
+          if (!this.tabs.has(tabId)) {
+            this.tabs.set(tabId, { info: { tabId, url: "about:blank", title: "", active: false, groupId: typeof created.groupId === "number" ? created.groupId : -1, ...(typeof created.targetId === "string" ? { targetId: created.targetId } : {}) } });
+          }
+          this.quiet.tabId = tabId;
         }
-        const tabId = created.tabId;
-        if (!this.tabs.has(tabId)) {
-          this.tabs.set(tabId, { info: { tabId, url: "about:blank", title: "", active: false, groupId: typeof created.groupId === "number" ? created.groupId : -1, ...(typeof created.targetId === "string" ? { targetId: created.targetId } : {}) } });
-        }
+        const quietTab = tabId;
         const challenge = /^(just a moment|attention required|one moment|please wait|checking (your )?browser|verifying|performing security verification|security check)/i;
         try {
-          await this.ensureTabAttached(tabId);
-          const exec = (method: string, params?: unknown) => this.execCdp(tabId, undefined, method, params);
+          await this.ensureTabAttached(quietTab);
+          const exec = (method: string, params?: unknown) => this.execCdp(quietTab, undefined, method, params);
           const clearance = async () =>
             (((await exec("Network.getCookies", { urls: [url] }).catch(() => null)) as { cookies?: Array<{ name: string; value: string }> } | null)?.cookies ?? []).find((c) => c.name === "cf_clearance")?.value ?? null;
           const title = async () => (((await exec("Target.getTargetInfo").catch(() => null)) as { targetInfo?: { title?: string; url?: string } } | null)?.targetInfo ?? {});
@@ -1393,7 +1409,7 @@ export class ExtensionRelayBridge {
             const y = (q[1] + q[5]) / 2 + Math.random() * 4 - 2;
             for (const type of ["mouseMoved", "mousePressed", "mouseReleased"] as const) {
               const params = { type, x, y, ...(type === "mouseMoved" ? {} : { button: "left", clickCount: 1 }) };
-              await beforeInput(tabId, "Input.dispatchMouseEvent", params, true, (m, p) => this.execCdp(tabId, undefined, m, p));
+              await beforeInput(quietTab, "Input.dispatchMouseEvent", params, true, (m, p) => this.execCdp(quietTab, undefined, m, p));
               await exec("Input.dispatchMouseEvent", params);
             }
             return true;
@@ -1420,7 +1436,17 @@ export class ExtensionRelayBridge {
           }
           this.respond(client, request, { cleared: false, newClearance: false, ms: Date.now() - started, title: last.title ?? "", clicks, reason: clicks ? "timed out on the challenge after clicking its box" : "timed out on the challenge" });
         } finally {
-          await this.callExtension({ type: "closeTab", tabId }).catch(() => {});
+          // Park it on a blank page for the next clear; close it after 10 idle minutes.
+          await this.execCdp(quietTab, undefined, "Page.navigate", { url: "about:blank" }).catch(() => {
+            if (this.quiet.tabId === quietTab) this.quiet.tabId = null; // gone: the next clear makes a new one
+          });
+          this.quiet.idle = setTimeout(() => {
+            if (this.quiet.tabId !== quietTab) return;
+            this.quiet.tabId = null;
+            void this.callExtension({ type: "closeTab", tabId: quietTab }).catch(() => {});
+          }, 10 * 60_000);
+          this.quiet.idle.unref?.();
+          release();
         }
         return;
       }
