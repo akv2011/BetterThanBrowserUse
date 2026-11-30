@@ -270,7 +270,10 @@ export function startHolder(opts: HolderOptions): {
       });
   function whileClosed(): void {
     if (chrome || adopting || closing) return;
-    const pids = otherBrowsers();
+    // While the stand-in answers, a pipe-less Chrome that is still starting is about to hand over; quit only one that
+    // took the data dir's lock (it got past). Under load a Dock start was seen before its hand-over and killed.
+    const holdsLock = (pid: number) => { try { return fs.readlinkSync(inDataDir("SingletonLock")).endsWith(`-${pid}`); } catch { return false; } };
+    const pids = otherBrowsers().filter((pid) => !standIn || holdsLock(pid));
     if (!pids.length) return standInForChrome();
     adopting = true;
     dropStandIn();
