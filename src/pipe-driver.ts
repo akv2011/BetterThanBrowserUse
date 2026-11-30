@@ -27,7 +27,9 @@ export const LAUNCH_MARKER = "data:text/html,<title>cbb-";
 
 /** How long a profile's last agent tab stays open, blanked, as the next tab after an agent closes it.
  *  CBB_WARM_MS overrides it (tests set 0 to reach the unload-and-reopen path). */
-const warmMs = () => Number(process.env.CBB_WARM_MS ?? 3 * 60_000);
+// An hour: a new tab in a profile that is not Chrome's last-used one can be made only by a command-line launch, which
+// raises Chrome over the user's app (12-01: a chat opening and closing tabs in another profile raised it 3 times in 2 minutes).
+const warmMs = () => Number(process.env.CBB_WARM_MS ?? 60 * 60_000);
 const WARM_URL = `${LAUNCH_MARKER}warm</title>`;
 
 /** Attach one profile to the bridge, driven by the shared pipe and scoped to `contextId`. */
@@ -94,9 +96,14 @@ export function drivePipeProfile(opts: {
   // at once (the chat sees it close), blanked, and kept as the next tab for warmMs(), like a cloud
   // provider's warm pool. Any other page in the context, such as the user's own window, means closing
   // costs nothing later, so it closes.
+  // Also kept when other pages are open, one spare per profile: the next tab reuses it instead of a launch that raises
+  // Chrome (Target.createTarget works only in the last-used profile).
   async function closeTarget(tid: string): Promise<void> {
-    const others = (await pipe.pageTargets().catch(() => [])).filter((p) => p.browserContextId === contextId && p.targetId !== tid);
-    if (others.length) return void (await pipe.send("Target.closeTarget", { targetId: tid }).catch(() => {}));
+    if (strays.length) return void (await pipe.send("Target.closeTarget", { targetId: tid }).catch(() => {}));
+    keepWarm(tid);
+  }
+
+  function keepWarm(tid: string): void {
     strays.push(tid);
     blanking.set(
       tid,
@@ -258,6 +265,16 @@ export function drivePipeProfile(opts: {
       if (typeof seq === "number") fail(seq, err instanceof Error ? err.message : String(err));
     }
   }
+
+  // A spare a previous daemon parked is still in Chrome (Chrome outlives the daemon): take it back, so it is reused and
+  // closed in time rather than left open for good.
+  void pipe.pageTargets().then((pages) => {
+    for (const p of pages) {
+      if (p.browserContextId !== contextId || p.url !== WARM_URL || strays.includes(p.targetId)) continue;
+      if (strays.length) void pipe.send("Target.closeTarget", { targetId: p.targetId }).catch(() => {});
+      else keepWarm(p.targetId);
+    }
+  }).catch(() => {});
 
   // Hand the bridge a synthetic extension connection and complete the hello handshake.
   toBridge = bridge.attachExtensionSocket(socket);

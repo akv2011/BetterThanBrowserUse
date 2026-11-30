@@ -54,6 +54,20 @@ afterAll(() => {
   fs.rmSync(udd, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
+// 11-29 12:14Z: a launch failed with "spawn EAGAIN" and the holder crashed on the unhandled error, 7 times in 8 minutes.
+it("survives a Chrome that fails to start, and keeps answering", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-holder-fail-"));
+  const broken = startHolder({ chromeBinary: path.join(dir, "no-such-chrome"), userDataDir: path.join(dir, "udd"), socketPath: path.join(dir, "chrome.sock") });
+  try {
+    await new Promise((r) => setTimeout(r, 2_500)); // the failed launch and its first retry
+    expect(broken.chromePid, "no Chrome, and the holder is still here").toBeUndefined();
+    expect(broken.idle).toBe(true);
+  } finally {
+    broken.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
+
 describe("holder: the daemon restarts, Chrome does not", () => {
   it("keeps the same Chrome across a daemon restart, with full access before and after", async () => {
     const sock = path.join(home, "chrome.sock");

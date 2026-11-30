@@ -232,7 +232,7 @@ describe("several profiles in one Chrome", () => {
       expect(await visible()).toBe("visible");
 
       // A Cloudflare check, cleared in a tab nobody sees. The plain tab opened by Chrome's command line passed the
-      // check but brought Chrome in front each time, about 24 times in 10 minutes for the scribblehub crawl (11-30).
+      // check but brought Chrome in front each time, about 24 times in 10 minutes for one crawl.
       const url = `http://127.0.0.1:${(challenge.address() as { port: number }).port}/novel/1`;
       const cdp = await agent.newBrowserCDPSession();
       const pagesBefore = agent.contexts()[0].pages().length;
@@ -277,4 +277,38 @@ describe("several profiles in one Chrome", () => {
       user.close();
     }
   }, 240_000);
+  // A new tab in a profile that is not the last-used one could only be made by a launch, which raises Chrome over the
+  // user's app (12-01: a chat opening and closing tabs in another profile raised it 3 times in 2 minutes). A closed tab is
+  // kept as that profile's spare, even with other tabs open, and the next tab reuses it.
+  it("reuses a closed tab for the next one in a profile that is not the last-used one, without a launch", async () => {
+    const logged: string[] = [];
+    const write = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      logged.push(String(chunk));
+      return (write as (...a: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof process.stderr.write;
+    const cdp = (name: string, client: string) => chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/${name}?client=${client}`);
+    const first = await cdp("pw-c", "SPARE_1");
+    const other = await cdp("pw-b", "SPARE_OTHER");
+    try {
+      const keep = await first.contexts()[0].newPage();
+      await keep.goto("data:text/html,<title>kept</title>");
+      const done = await first.contexts()[0].newPage();
+      await done.goto("data:text/html,<title>done</title>");
+      // Another profile becomes the last-used one, so Chrome now refuses new tabs in pw-c's context.
+      await (await other.contexts()[0].newPage()).goto("data:text/html,<title>other</title>");
+      await done.close();
+      logged.length = 0;
+      const second = await cdp("pw-c", "SPARE_2");
+      const page = await second.contexts()[0].newPage();
+      await page.goto("data:text/html,<title>next</title>");
+      expect(await page.title()).toBe("next");
+      expect(logged.join(""), "no launch, so Chrome was not raised").not.toMatch(/"Profile 3" by launch/);
+      await second.close();
+    } finally {
+      process.stderr.write = write;
+      await first.close();
+      await other.close();
+    }
+  }, 90_000);
 });

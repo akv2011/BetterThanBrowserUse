@@ -68,6 +68,7 @@ export function startHolder(opts: HolderOptions): {
   let ownId = OWN_ID_BASE;
   let closing = false;
   let adopting = false; // quitting a Chrome that started without the pipe, to reopen it here
+  let failedLaunches = 0; // in a row; reset once a Chrome runs
 
   /** Watch for sessions opening and closing, without parsing every (possibly huge) message. */
   const track = (raw: string): void => {
@@ -163,7 +164,7 @@ export function startHolder(opts: HolderOptions): {
 
   /** Start Chrome on the pipe and serve it on socketPath while it runs. No-op while it runs. */
   const launch = (extra: string[] = []): void => {
-    if (chrome || adopting) return; // an adoption launches as soon as the other Chrome is gone
+    if (chrome || adopting || closing) return; // an adoption launches as soon as the other Chrome is gone
     dropStandIn();
     const startedAt = Date.now();
     // Unique: a handed-over start can repeat a URL of extraArgs, and headless Chrome exits 13
@@ -222,6 +223,21 @@ export function startHolder(opts: HolderOptions): {
     srv.listen(opts.socketPath, () => fs.chmodSync(opts.socketPath, 0o600));
     server = srv;
 
+    // A launch can fail outright (11-29 12:14Z: "spawn EAGAIN", macOS out of processes). Unhandled, that error crashed
+    // the holder; launchd restarted it, the next Dock click handed over again and it crashed again, 7 times in 8 minutes
+    // while the user's clicks opened nothing. Log it, stay up, and try again a little later.
+    proc.on("error", (err) => {
+      log.warn(`Chrome did not start: ${String(err)}`);
+      if (chrome !== proc) return;
+      chrome = null;
+      toChrome = null;
+      server = null;
+      srv.close();
+      failedLaunches++;
+      if (failedLaunches <= 5 && !closing) setTimeout(() => !chrome && !closing && launch(extra), 2_000 * failedLaunches).unref();
+      else whileClosed();
+    });
+    proc.on("spawn", () => (failedLaunches = 0));
     proc.on("exit", (code, signal) => {
       // A Chrome that quits within seconds of launch handed its window to a Chrome already running
       // on the same data dir without the pipe (opened from the Dock), which the bridge cannot drive.
