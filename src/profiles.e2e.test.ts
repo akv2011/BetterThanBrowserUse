@@ -31,7 +31,13 @@ const challenge = http.createServer((req, res) => {
     return void res.writeHead(200, { "Content-Type": "text/html" }).end(`<body style="margin:0"><input type="checkbox" id="cb" style="position:absolute;left:18px;top:22px;width:24px;height:24px">
       <script>document.getElementById("cb").addEventListener("click", (e) => e.isTrusted && parent.postMessage("passed", "*"));</script></body>`);
   }
-  if ((req.headers.cookie ?? "").includes("cf_clearance=")) return void res.writeHead(200, { "Content-Type": "text/html" }).end("<title>Real page</title>ok");
+  if ((req.headers.cookie ?? "").includes("cf_clearance=")) {
+    // The real page, with Cloudflare's JavaScript detections: 2.5 s after the page view they write their result into
+    // cf_clearance, which a quiet clear that leaves too early cuts off.
+    return void res.writeHead(200, { "Content-Type": "text/html" }).end(`<title>Real page</title>ok<script>
+      setTimeout(() => (document.cookie = "cf_jsd=passed; path=/; max-age=600"), 2500);
+    </script>`);
+  }
   if (req.url?.startsWith("/interactive")) {
     // "Verify you are human": the box sits in an iframe inside a closed shadow root, and nothing passes until it is clicked.
     return void res.writeHead(200, { "Content-Type": "text/html" }).end(`<title>Just a moment...</title><div id="host"></div><script>
@@ -222,6 +228,9 @@ describe("several profiles in one Chrome", () => {
       const first = (await cdp.send("Bridge.clearChallenge" as "Browser.getVersion", { url, timeoutMs: 20_000 } as object)) as Record<string, unknown>;
       // Answered once the quiet tab shows the real page, not at the first new cookie (the redirect may still be pending).
       expect(first, JSON.stringify(first)).toMatchObject({ cleared: true, newClearance: true, title: "Real page" });
+      // It stayed on the real page long enough for the page's own check to write its result (cf_jsd here).
+      const jar = (await cdp.send("Storage.getCookies" as "Browser.getVersion")) as unknown as { cookies: Array<{ name: string }> };
+      expect(jar.cookies.some((c) => c.name === "cf_jsd"), "the page's after-load check finished before the clear left").toBe(true);
       expect(await visible(), "the user's tab stayed in front").toBe("visible");
       expect(agent.contexts()[0].pages(), "the client never saw the quiet tab").toHaveLength(pagesBefore);
       const { tabs } = (await cdp.send("Bridge.listAllTabs" as "Browser.getVersion")) as unknown as { tabs: Array<{ url: string }> };

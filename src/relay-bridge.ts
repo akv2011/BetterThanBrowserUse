@@ -1345,6 +1345,9 @@ export class ExtensionRelayBridge {
         const url = String(request.params?.url ?? "");
         if (!/^https?:\/\//.test(url)) return void this.respondError(client, request, "url (http or https) is required", -32602);
         const timeoutMs = Math.min(Number(request.params?.timeoutMs) || 90_000, 180_000);
+        // Time on the real page before leaving: Cloudflare's JavaScript detections run on an HTML page view and write
+        // their result into cf_clearance, which it keeps refreshing (developers.cloudflare.com, JavaScript Detections).
+        const settleMs = Math.min(Math.max(Number(request.params?.settleMs) || 5_000, 1_500), 15_000);
         const started = Date.now();
         // One clear at a time per profile: they share the parked tab.
         const turn = this.quiet.queue.then(() => undefined);
@@ -1418,6 +1421,8 @@ export class ExtensionRelayBridge {
           let challengeSince = 0;
           let nextClick = 0;
           let clicks = 0;
+          let lastCookie: string | null = null;
+          let cookieSince = 0;
           let last: { title?: string; url?: string } = {};
           while (Date.now() - started < timeoutMs) {
             await new Promise((r) => setTimeout(r, 500));
@@ -1429,8 +1434,12 @@ export class ExtensionRelayBridge {
               if (await clickBox().catch(() => false)) clicks++;
             }
             calmSince = calm ? calmSince || Date.now() : 0;
-            if (calmSince && Date.now() - calmSince >= 1_500) {
-              const now = await clearance();
+            if (!calmSince) continue;
+            // On the real page: stay settleMs, and until cf_clearance has not changed for 2 s (at most 15 s more).
+            const now = await clearance();
+            if (now !== lastCookie) [lastCookie, cookieSince] = [now, Date.now()];
+            const settled = Date.now() - calmSince >= settleMs && Date.now() - cookieSince >= 2_000;
+            if (settled || Date.now() - calmSince >= settleMs + 15_000) {
               return void this.respond(client, request, { cleared: true, newClearance: !!now && now !== before, ms: Date.now() - started, title: last.title ?? "", clicks });
             }
           }

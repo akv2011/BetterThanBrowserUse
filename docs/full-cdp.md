@@ -79,7 +79,9 @@ well as for agents.
    leak), a patchright-core client may clear.
 2. **`Bridge.clearChallenge { url, timeoutMs? }`, when the agent tab loops.** The bridge opens the url in a background
    tab of the chat's profile that no client sees, attaches only to turn on focus emulation (no Runtime.enable, no
-   Page.enable, no script), waits until that tab shows a page that is not a challenge for 1.5 s (90 s by default),
+   Page.enable, no script), waits until that tab shows the real page, then stays on it `settleMs` (5 s by default) and
+   until `cf_clearance` has not changed for 2 s, because Cloudflare's JavaScript detections write their result into it
+   after an HTML page view (90 s in all by default),
    closes the tab and answers `{ cleared, newClearance, ms, title, reason? }`. Answering at the first changed
    `cf_clearance` was too early: the profile's cookie jar is shared with other tabs, and the challenge's last
    redirect may still be pending, so a caller's reload right after was blocked on about 9% of pages. After 6 s on a challenge it
