@@ -24,6 +24,7 @@ const servers: ChildProcess[] = [];
 
 // A stand-in for a Cloudflare check: it sets cf_clearance only in a tab that is visible, paints, and has no CDP
 // Runtime enabled (the runtimeEnableLeak check bot vendors run: logging an Error then reads its name 3 times).
+let stubbornLoads = 0;
 const challenge = http.createServer((req, res) => {
   const port = (challenge.address() as { port: number }).port;
   if (req.url?.startsWith("/cdn-cgi/challenge-platform/box")) {
@@ -36,6 +37,16 @@ const challenge = http.createServer((req, res) => {
     // cf_clearance, which a quiet clear that leaves too early cuts off.
     return void res.writeHead(200, { "Content-Type": "text/html" }).end(`<title>Real page</title>ok<script>
       setTimeout(() => (document.cookie = "cf_jsd=passed; path=/; max-age=600"), 2500);
+    </script>`);
+  }
+  if (req.url?.startsWith("/stubborn")) {
+    // A box that never passes on the first load of the page, whatever is clicked, and passes on a click after a reload.
+    stubbornLoads++;
+    const pass = stubbornLoads > 1;
+    return void res.writeHead(200, { "Content-Type": "text/html" }).end(`<title>Just a moment...</title><div id="host"></div><script>
+      const shadow = document.getElementById("host").attachShadow({ mode: "closed" });
+      shadow.innerHTML = '<iframe src="http://localhost:${port}/cdn-cgi/challenge-platform/box" style="width:300px;height:65px;border:0"></iframe>';
+      addEventListener("message", (e) => { if (e.data !== "passed" || !${pass}) return; document.cookie = "cf_clearance=s" + Date.now() + "; path=" + location.pathname + "; max-age=600"; setTimeout(() => location.reload(), 1000); });
     </script>`);
   }
   if (req.url?.startsWith("/interactive")) {
@@ -244,6 +255,10 @@ describe("several profiles in one Chrome", () => {
       const boxed = (await cdp.send("Bridge.clearChallenge" as "Browser.getVersion", { url: boxUrl, timeoutMs: 40_000 } as object)) as Record<string, unknown>;
       expect(boxed, JSON.stringify(boxed)).toMatchObject({ cleared: true, newClearance: true, title: "Real page", clicks: 1 });
       expect(await visible(), "still behind the user's tab").toBe("visible");
+      // Three clicks that never pass: the bridge loads the page once more for a fresh check, then clicks again.
+      const stubborn = `http://127.0.0.1:${(challenge.address() as { port: number }).port}/stubborn/1`; // no clearance on this path yet
+      const retried = (await cdp.send("Bridge.clearChallenge" as "Browser.getVersion", { url: stubborn, timeoutMs: 120_000 } as object)) as Record<string, unknown>;
+      expect(retried, JSON.stringify(retried)).toMatchObject({ cleared: true, newClearance: true, title: "Real page", clicks: 4 });
 
       // Chrome makes a background tab only in the last-used profile; with another profile in use, the clear reuses its
       // parked tab instead of being refused (11-30: refused twice in 10 minutes while the user worked in another profile).
@@ -261,5 +276,5 @@ describe("several profiles in one Chrome", () => {
       raw.close();
       user.close();
     }
-  }, 60_000);
+  }, 240_000);
 });

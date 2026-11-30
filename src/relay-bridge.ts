@@ -1430,6 +1430,8 @@ export class ExtensionRelayBridge {
           let challengeSince = 0;
           let nextClick = 0;
           let clicks = 0;
+          let pageClicks = 0;
+          let reloaded = false;
           let lastCookie: string | null = null;
           let cookieSince = 0;
           let last: { title?: string; url?: string } = {};
@@ -1438,9 +1440,15 @@ export class ExtensionRelayBridge {
             last = await title();
             const calm = !!last.title && /^https?:/.test(last.url ?? "") && !challenge.test(last.title) && last.title !== new URL(url).host;
             challengeSince = !calm && !!last.title && challenge.test(last.title) ? challengeSince || Date.now() : 0;
-            if (challengeSince && Date.now() - challengeSince > 6_000 && Date.now() > nextClick && clicks < 3) {
+            if (challengeSince && Date.now() - challengeSince > 6_000 && Date.now() > nextClick && pageClicks < 3) {
               nextClick = Date.now() + 15_000; // let one click play out before the next
-              if (await clickBox().catch(() => false)) clicks++;
+              if (await clickBox().catch(() => false)) [clicks, pageClicks] = [clicks + 1, pageClicks + 1];
+            } else if (pageClicks >= 3 && Date.now() > nextClick && !reloaded) {
+              // Three clicks and the box still did not pass: load the page once more for a fresh check, as a person
+              // would (11-30: 2 of 136 clears timed out after 3 clicks on scribblehub).
+              reloaded = true;
+              [pageClicks, challengeSince, nextClick] = [0, 0, 0];
+              await exec("Page.navigate", { url });
             }
             calmSince = calm ? calmSince || Date.now() : 0;
             if (!calmSince) continue;
