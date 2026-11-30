@@ -70,7 +70,7 @@ export function drivePipeProfile(opts: {
    *  context only while it is the last-used profile (DevToolsBrowserContextManager::GetProfileById), and
    *  any other profile's window becoming active changes that. So a tab the daemon already opened by
    *  launch goes first, and a refused createTarget opens one by launch, which works for any profile. */
-  async function createInContext(url: string): Promise<string> {
+  async function createInContext(url: string, noLaunch = false): Promise<string> {
     const spare = strays.shift();
     // A warm tab still blanking must finish first, or the blank page could land over the chat's URL.
     if (spare && (await (blanking.get(spare) ?? true)) && (await navigate(spare, url))) return spare;
@@ -79,7 +79,8 @@ export function drivePipeProfile(opts: {
       // front of the app the user was in, once per agent tab (11-10). Like the extension's active: false.
       return ((await pipe.send("Target.createTarget", { url, browserContextId: contextId, background: true }, undefined, 20_000)) as { targetId: string }).targetId;
     } catch (err) {
-      if (!opts.openTab || !String(err).includes("Failed to find browser context")) throw err;
+      // noLaunch: a command-line launch raises Chrome over the user's app, which a quiet tab must never do.
+      if (noLaunch || !opts.openTab || !String(err).includes("Failed to find browser context")) throw err;
       const opened = await opts.openTab();
       if (!opened || !(await navigate(opened.targetId, url))) throw err;
       if (opened.contextId !== contextId) log.info(`${email}: context was gone; rebound to a fresh one`);
@@ -190,7 +191,7 @@ export function drivePipeProfile(opts: {
           toBridge?.onMessage(JSON.stringify({ type: "pong" }));
           return;
         case "createTab": {
-          const tid = await createInContext(String(msg.url ?? "about:blank"));
+          const tid = await createInContext(String(msg.url ?? "about:blank"), msg.noLaunch === true);
           // A tab listing may already have given this target an id: Chrome lists a just-launched tab with
           // an empty URL at times, which the marker filter misses. A second id for the same target vanished
           // on the next sync, so the chat lost its first page and the tab sat in no group.

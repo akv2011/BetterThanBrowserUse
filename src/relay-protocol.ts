@@ -99,7 +99,7 @@ export type RelayCommandBody =
    * Open a tab in a client's group: the existing group when groupId is set and still exists,
    * otherwise a new group with this title and color. Result: { tabId: number; groupId: number }.
    */
-  | { type: "createTab"; url: string; groupId?: number; title: string; color: GroupColor }
+  | { type: "createTab"; url: string; groupId?: number; title: string; color: GroupColor; noLaunch?: boolean }
   /** Move any tab into a client's group (same rule as createTab). Result: { groupId: number; tab: RelayTabInfo }. */
   | { type: "groupTab"; tabId: number; groupId?: number; title: string; color: GroupColor }
   /** Move a tab out of its group. Result: {}. */

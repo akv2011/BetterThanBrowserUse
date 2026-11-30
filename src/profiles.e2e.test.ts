@@ -7,6 +7,7 @@
  */
 import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
@@ -20,6 +21,23 @@ let home = "";
 let udd = "";
 let display: ChildProcess[] = [];
 const servers: ChildProcess[] = [];
+
+// A stand-in for a Cloudflare check: it sets cf_clearance only in a tab that is visible, paints, and has no CDP
+// Runtime enabled (the runtimeEnableLeak check bot vendors run: logging an Error then reads its name 3 times).
+const challenge = http.createServer((req, res) => {
+  if ((req.headers.cookie ?? "").includes("cf_clearance=")) return void res.writeHead(200, { "Content-Type": "text/html" }).end("<title>Real page</title>ok");
+  res.writeHead(200, { "Content-Type": "text/html" }).end(`<title>Just a moment...</title><script>
+    let frames = 0; requestAnimationFrame(function f() { frames++; requestAnimationFrame(f); });
+    let reads = 0; class Probe extends Error { get name() { reads++; return "Probe"; } }
+    setTimeout(() => {
+      for (let i = 0; i < 5; i++) console.debug(new Probe("x"));
+      const why = document.visibilityState !== "visible" ? "hidden" : frames < 5 ? "no frames" : reads > 7 ? "devtools seen" : "";
+      if (why) return void (document.title = "stuck: " + why);
+      document.cookie = "cf_clearance=c" + Date.now() + "; path=/; max-age=600";
+      location.reload();
+    }, 800);
+  </script>`);
+});
 
 /** A raw CDP client on the bridge, as a script or playwright-mcp (noDefaults) sees it: it sends nothing extra. */
 async function rawClient(url: string) {
@@ -60,6 +78,7 @@ const profileOf = async (call: Awaited<ReturnType<typeof mcp>>): Promise<string>
 
 beforeAll(async () => {
   display = await ensureDisplay();
+  await new Promise<void>((r) => challenge.listen(0, "127.0.0.1", r));
   home = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-prof-home-"));
   udd = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-prof-udd-"));
   fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify({ "pw-a": "Default", "pw-b": "Profile 2", "pw-c": "Profile 3", "pw-d": "Profile 4" }));
@@ -72,6 +91,7 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(async () => {
+  challenge.close();
   for (const p of servers) p.kill();
   await daemon?.close();
   for (const p of display) p.kill();
@@ -146,7 +166,7 @@ describe("several profiles in one Chrome", () => {
     }
   }, 60_000);
 
-  it("opens an agent's tab behind the user's, and the agent can still click in it", async () => {
+  it("opens an agent's tab behind the user's, the agent can still click in it, and a check clears unseen", async () => {
     // The user's tab over raw CDP: the bridge (and Playwright) turn on focus emulation, which reports every
     // tab they drive as visible, so only a tab with emulation turned back off shows whether it is in front.
     const user = await rawClient(`ws://127.0.0.1:${daemon.port}/cdp/pw-a?client=USER_TAB`);
@@ -179,6 +199,22 @@ describe("several profiles in one Chrome", () => {
       expect(state).toMatchObject({ v: "visible", focus: true });
       expect(state.frames).toBeGreaterThan(10); // a hidden tab runs none
       expect(await visible()).toBe("visible");
+
+      // A Cloudflare check, cleared in a tab nobody sees. The plain tab opened by Chrome's command line passed the
+      // check but brought Chrome in front each time, about 24 times in 10 minutes for the scribblehub crawl (11-30).
+      const url = `http://127.0.0.1:${(challenge.address() as { port: number }).port}/novel/1`;
+      const cdp = await agent.newBrowserCDPSession();
+      const pagesBefore = agent.contexts()[0].pages().length;
+      const first = (await cdp.send("Bridge.clearChallenge" as "Browser.getVersion", { url, timeoutMs: 20_000 } as object)) as Record<string, unknown>;
+      expect(first, JSON.stringify(first)).toMatchObject({ cleared: true, newClearance: true });
+      expect(await visible(), "the user's tab stayed in front").toBe("visible");
+      expect(agent.contexts()[0].pages(), "the client never saw the quiet tab").toHaveLength(pagesBefore);
+      const { tabs } = (await cdp.send("Bridge.listAllTabs" as "Browser.getVersion")) as unknown as { tabs: Array<{ url: string }> };
+      expect(tabs.some((t) => t.url.includes("/novel/1")), "the quiet tab is closed").toBe(false);
+      // The agent's own tab loads on that cookie, and a second clear finds nothing to do.
+      await page.goto(url);
+      expect(await page.title()).toBe("Real page");
+      expect(await cdp.send("Bridge.clearChallenge" as "Browser.getVersion", { url, timeoutMs: 20_000 } as object)).toMatchObject({ cleared: true, newClearance: false });
     } finally {
       await agent.close();
       raw.close();

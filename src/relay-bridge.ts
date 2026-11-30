@@ -1333,6 +1333,56 @@ export class ExtensionRelayBridge {
         await done((await evalValue(`!!(${find.otp})`)) ? "otp" : (await evalValue(`!!(${find.captcha})`)) ? "captcha" : null);
         return;
       }
+      case "Bridge.clearChallenge": {
+        // { url, timeoutMs? (90 s, at most 180 s) }. Clear a Cloudflare check without raising Chrome: open the url in
+        // a background tab of this profile that no client sees or drives. The bridge attaches to it only to turn on
+        // focus emulation (a hidden tab never runs the check) and sends nothing a page can see: no Runtime.enable, no
+        // Page.enable, no script. Wait for a new cf_clearance (or for a page that is not a challenge), close the tab,
+        // and answer { cleared, newClearance, ms, title, reason? }. The chat's own tabs then load on that cookie.
+        // Replaces opening a plain tab by Chrome's command line, which brings Chrome in front every time (11-30).
+        const url = String(request.params?.url ?? "");
+        if (!/^https?:\/\//.test(url)) return void this.respondError(client, request, "url (http or https) is required", -32602);
+        const timeoutMs = Math.min(Number(request.params?.timeoutMs) || 90_000, 180_000);
+        const started = Date.now();
+        const created = (await this.callExtension({ type: "createTab", url: "about:blank", title: "cf-clear", color: "grey", noLaunch: true }).catch((err: unknown) => ({ error: String(err) }))) as
+          | { tabId?: unknown; groupId?: unknown; targetId?: unknown; error?: string }
+          | null;
+        if (typeof created?.tabId !== "number") {
+          // Chrome takes a background tab only into the last-used profile; the other way in raises Chrome.
+          this.respond(client, request, { cleared: false, newClearance: false, ms: Date.now() - started, title: "", reason: `no background tab in this profile right now (${created?.error ?? "no tab"}); retry, or open it yourself` });
+          return;
+        }
+        const tabId = created.tabId;
+        if (!this.tabs.has(tabId)) {
+          this.tabs.set(tabId, { info: { tabId, url: "about:blank", title: "", active: false, groupId: typeof created.groupId === "number" ? created.groupId : -1, ...(typeof created.targetId === "string" ? { targetId: created.targetId } : {}) } });
+        }
+        const challenge = /^(just a moment|attention required|one moment|please wait|checking (your )?browser|verifying|performing security verification|security check)/i;
+        try {
+          await this.ensureTabAttached(tabId);
+          const exec = (method: string, params?: unknown) => this.execCdp(tabId, undefined, method, params);
+          const clearance = async () =>
+            (((await exec("Network.getCookies", { urls: [url] }).catch(() => null)) as { cookies?: Array<{ name: string; value: string }> } | null)?.cookies ?? []).find((c) => c.name === "cf_clearance")?.value ?? null;
+          const title = async () => (((await exec("Target.getTargetInfo").catch(() => null)) as { targetInfo?: { title?: string; url?: string } } | null)?.targetInfo ?? {});
+          const before = await clearance();
+          await exec("Page.navigate", { url });
+          let calmSince = 0;
+          let last: { title?: string; url?: string } = {};
+          while (Date.now() - started < timeoutMs) {
+            await new Promise((r) => setTimeout(r, 500));
+            const now = await clearance();
+            last = await title();
+            if (now && now !== before) return void this.respond(client, request, { cleared: true, newClearance: true, ms: Date.now() - started, title: last.title ?? "" });
+            // A page that is loaded and is not a challenge: the profile's clearance still holds.
+            const calm = !!last.title && last.url !== "about:blank" && !challenge.test(last.title) && last.title !== new URL(url).host;
+            calmSince = calm ? calmSince || Date.now() : 0;
+            if (calmSince && Date.now() - calmSince > 2_000) return void this.respond(client, request, { cleared: true, newClearance: false, ms: Date.now() - started, title: last.title ?? "" });
+          }
+          this.respond(client, request, { cleared: false, newClearance: false, ms: Date.now() - started, title: last.title ?? "", reason: "timed out on the challenge" });
+        } finally {
+          await this.callExtension({ type: "closeTab", tabId }).catch(() => {});
+        }
+        return;
+      }
       case "Bridge.requestHuman": {
         // Last resort: the agent has TRIED the captcha / 2FA / login itself and is stuck. Ping the
         // user once, then poll `until` (a JS expression that becomes true once they solve it) on the

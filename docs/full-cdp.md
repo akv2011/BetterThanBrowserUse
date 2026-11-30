@@ -77,7 +77,12 @@ well as for agents.
    hidden or throttled. In a test, 4 of 4 fresh challenges cleared in 8 to 38 s with no click and without moving
    the user's window. Wait up to about 45 s; do not reload. Where stock Playwright still loops (its Runtime.enable
    leak), a patchright-core client may clear.
-2. **A plain tab, when the agent tab loops.** Run Chrome's command line with a marker on the URL
+2. **`Bridge.clearChallenge { url, timeoutMs? }`, when the agent tab loops.** The bridge opens the url in a background
+   tab of the chat's profile that no client sees, attaches only to turn on focus emulation (no Runtime.enable, no
+   Page.enable, no script), waits for a new `cf_clearance` (90 s by default), closes the tab and answers
+   `{ cleared, newClearance, ms, title, reason? }`. It never launches Chrome's command line, so Chrome stays behind
+   the user's app.
+2b. **A plain tab by command line, the older route.** It brings Chrome to the front every time. Run Chrome's command line with a marker on the URL
    (`"<url>?plainclear=1"`, with `--user-data-dir` and `--profile-directory`). A running Chrome opens it as a normal
    tab with no CDP attached; a closed one is started by the holder with that URL. The tab comes to the front, so use
    it only after step 1 fails. Never attach to it: poll `cf_clearance` with `context.cookies(url)` from your own
