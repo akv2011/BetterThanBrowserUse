@@ -1369,9 +1369,9 @@ export class ExtensionRelayBridge {
           // jar is the profile's, so another tab can change it, and the challenge's last redirect may still be on its
           // way (11-30: returning at the first new cf_clearance, 1 s in, left 9% of the crawler's reloads blocked).
           // Cloudflare's interactive check ("Verify you are human") waits for a click on the box in its iframe. After a
-          // few seconds on the challenge, click it the way a person does, in this background tab (Arun allows clicking
-          // the box, 10-23); 11-30: 2 of 7 quiet clears timed out at 90 s on scribblehub without it. DOM.getDocument
-          // with pierce reaches the iframe through a closed shadow root and runs no script in the page.
+          // few seconds on the challenge, click it the way a person does, in this background tab; without the click,
+          // quiet clears timed out on such checks. DOM.getDocument with pierce reaches the iframe through a closed
+          // shadow root and runs no script in the page.
           const clickBox = async (): Promise<boolean> => {
             type DomNode = { nodeId: number; nodeName?: string; attributes?: string[]; children?: DomNode[]; shadowRoots?: DomNode[]; contentDocument?: DomNode };
             const { root } = (await exec("DOM.getDocument", { depth: -1, pierce: true })) as { root: DomNode };
