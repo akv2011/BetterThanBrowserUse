@@ -32,8 +32,9 @@ const hostOf = (urlOrDomain: unknown): string => {
   try { return new URL(v).hostname; } catch { return v.replace(/^\./, "").split(/[/:]/)[0]; }
 };
 /** Cloudflare's own cookies: challenge and bot-score state, never a sign-in. Deleting them starts a fresh Cloudflare
- *  session on that site (a new check), the way out of a session Cloudflare has blocked while a fresh browser on the
- *  same IP still loads the site. */
+ *  session on that site (a new check). cf_clearance is a partitioned cookie: Network.deleteCookies needs its name,
+ *  domain, path and partitionKey together, or it silently deletes nothing. A hard block ("Sorry, you have been
+ *  blocked") can also be on the IP address, which a fresh session does not change. */
 const CLOUDFLARE_COOKIE = /^(cf_clearance|__cf_bm|_cfuvid|__cflb|cf_ob_info|cf_use_ob|cf_chl_.*)$/;
 /** Storage types that hold a site's sign-in: cookies, and the stores Firebase, Supabase and Auth0 keep sessions in. */
 const LOGIN_STORES = /\b(all|cookies|local_storage|indexeddb|storage_buckets|shared_storage|websql|file_systems)\b/;
