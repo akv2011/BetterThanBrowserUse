@@ -25,7 +25,21 @@ const servers: ChildProcess[] = [];
 // A stand-in for a Cloudflare check: it sets cf_clearance only in a tab that is visible, paints, and has no CDP
 // Runtime enabled (the runtimeEnableLeak check bot vendors run: logging an Error then reads its name 3 times).
 const challenge = http.createServer((req, res) => {
+  const port = (challenge.address() as { port: number }).port;
+  if (req.url?.startsWith("/cdn-cgi/challenge-platform/box")) {
+    // The interactive box, cross-origin like Cloudflare's: it passes only on a trusted click on the checkbox.
+    return void res.writeHead(200, { "Content-Type": "text/html" }).end(`<body style="margin:0"><input type="checkbox" id="cb" style="position:absolute;left:18px;top:22px;width:24px;height:24px">
+      <script>document.getElementById("cb").addEventListener("click", (e) => e.isTrusted && parent.postMessage("passed", "*"));</script></body>`);
+  }
   if ((req.headers.cookie ?? "").includes("cf_clearance=")) return void res.writeHead(200, { "Content-Type": "text/html" }).end("<title>Real page</title>ok");
+  if (req.url?.startsWith("/interactive")) {
+    // "Verify you are human": the box sits in an iframe inside a closed shadow root, and nothing passes until it is clicked.
+    return void res.writeHead(200, { "Content-Type": "text/html" }).end(`<title>Just a moment...</title><div id="host"></div><script>
+      const shadow = document.getElementById("host").attachShadow({ mode: "closed" });
+      shadow.innerHTML = '<iframe src="http://127.0.0.1:${port}/cdn-cgi/challenge-platform/box" style="width:300px;height:65px;border:0"></iframe>';
+      addEventListener("message", (e) => { if (e.data !== "passed") return; document.cookie = "cf_clearance=i" + Date.now() + "; path=/; max-age=600"; setTimeout(() => location.reload(), 1000); });
+    </script>`);
+  }
   res.writeHead(200, { "Content-Type": "text/html" }).end(`<title>Just a moment...</title><script>
     let frames = 0; requestAnimationFrame(function f() { frames++; requestAnimationFrame(f); });
     let reads = 0; class Probe extends Error { get name() { reads++; return "Probe"; } }
@@ -216,6 +230,11 @@ describe("several profiles in one Chrome", () => {
       await page.goto(url);
       expect(await page.title()).toBe("Real page");
       expect(await cdp.send("Bridge.clearChallenge" as "Browser.getVersion", { url, timeoutMs: 20_000 } as object)).toMatchObject({ cleared: true, newClearance: false });
+      // Cloudflare's interactive box waits for a click: the bridge clicks it in the background tab, like a person.
+      const boxUrl = `http://localhost:${(challenge.address() as { port: number }).port}/interactive/2`; // no clearance on this host yet
+      const boxed = (await cdp.send("Bridge.clearChallenge" as "Browser.getVersion", { url: boxUrl, timeoutMs: 40_000 } as object)) as Record<string, unknown>;
+      expect(boxed, JSON.stringify(boxed)).toMatchObject({ cleared: true, newClearance: true, title: "Real page", clicks: 1 });
+      expect(await visible(), "still behind the user's tab").toBe("visible");
     } finally {
       await agent.close();
       raw.close();

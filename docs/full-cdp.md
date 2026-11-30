@@ -82,7 +82,9 @@ well as for agents.
    Page.enable, no script), waits until that tab shows a page that is not a challenge for 1.5 s (90 s by default),
    closes the tab and answers `{ cleared, newClearance, ms, title, reason? }`. Answering at the first changed
    `cf_clearance` was too early: the profile's cookie jar is shared with other tabs, and the challenge's last
-   redirect may still be pending, so a caller's reload right after was blocked on about 9% of pages. It never launches Chrome's command line, so Chrome stays behind
+   redirect may still be pending, so a caller's reload right after was blocked on about 9% of pages. After 6 s on a challenge it
+   clicks Cloudflare's "Verify you are human" checkbox (found with `DOM.getDocument` pierce, through the closed shadow
+   root, no script in the page) with the human pointer path, at most 3 times; without it 2 of 7 clears timed out. It never launches Chrome's command line, so Chrome stays behind
    the user's app.
 2b. **A plain tab by command line, the older route.** It brings Chrome to the front every time. Run Chrome's command line with a marker on the URL
    (`"<url>?plainclear=1"`, with `--user-data-dir` and `--profile-directory`). A running Chrome opens it as a normal

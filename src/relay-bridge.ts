@@ -1368,19 +1368,57 @@ export class ExtensionRelayBridge {
           // Done only when this tab itself shows the real page for a moment, not when the cookie first changes: the
           // jar is the profile's, so another tab can change it, and the challenge's last redirect may still be on its
           // way (11-30: returning at the first new cf_clearance, 1 s in, left 9% of the crawler's reloads blocked).
+          // Cloudflare's interactive check ("Verify you are human") waits for a click on the box in its iframe. After a
+          // few seconds on the challenge, click it the way a person does, in this background tab (Arun allows clicking
+          // the box, 10-23); 11-30: 2 of 7 quiet clears timed out at 90 s on scribblehub without it. DOM.getDocument
+          // with pierce reaches the iframe through a closed shadow root and runs no script in the page.
+          const clickBox = async (): Promise<boolean> => {
+            type DomNode = { nodeId: number; nodeName?: string; attributes?: string[]; children?: DomNode[]; shadowRoots?: DomNode[]; contentDocument?: DomNode };
+            const { root } = (await exec("DOM.getDocument", { depth: -1, pierce: true })) as { root: DomNode };
+            const find = (n: DomNode): DomNode | null => {
+              const attrs = n.attributes ?? [];
+              const src = attrs[attrs.indexOf("src") + 1] ?? "";
+              if (n.nodeName === "IFRAME" && attrs.includes("src") && /challenges\.cloudflare\.com|challenge-platform|turnstile/.test(src)) return n;
+              for (const c of [...(n.children ?? []), ...(n.shadowRoots ?? [])]) {
+                const hit = find(c);
+                if (hit) return hit;
+              }
+              return null;
+            };
+            const frame = find(root);
+            if (!frame) return false;
+            const q = ((await exec("DOM.getBoxModel", { nodeId: frame.nodeId }).catch(() => null)) as { model?: { content?: number[] } } | null)?.model?.content;
+            if (!q || q[4] - q[0] < 20) return false;
+            const x = q[0] + Math.min(30, (q[4] - q[0]) / 2) + Math.random() * 6 - 3; // the box sits at the frame's left edge
+            const y = (q[1] + q[5]) / 2 + Math.random() * 4 - 2;
+            for (const type of ["mouseMoved", "mousePressed", "mouseReleased"] as const) {
+              const params = { type, x, y, ...(type === "mouseMoved" ? {} : { button: "left", clickCount: 1 }) };
+              await beforeInput(tabId, "Input.dispatchMouseEvent", params, true, (m, p) => this.execCdp(tabId, undefined, m, p));
+              await exec("Input.dispatchMouseEvent", params);
+            }
+            return true;
+          };
           let calmSince = 0;
+          let challengeSince = 0;
+          let nextClick = 0;
+          let clicks = 0;
           let last: { title?: string; url?: string } = {};
           while (Date.now() - started < timeoutMs) {
             await new Promise((r) => setTimeout(r, 500));
             last = await title();
             const calm = !!last.title && last.url !== "about:blank" && !challenge.test(last.title) && last.title !== new URL(url).host;
+            challengeSince = !calm && !!last.title && challenge.test(last.title) ? challengeSince || Date.now() : 0;
+            if (challengeSince && Date.now() - challengeSince > 6_000 && Date.now() > nextClick && clicks < 3) {
+              nextClick = Date.now() + 15_000; // let one click play out before the next
+              if (await clickBox().catch(() => false)) clicks++;
+            }
             calmSince = calm ? calmSince || Date.now() : 0;
             if (calmSince && Date.now() - calmSince >= 1_500) {
               const now = await clearance();
-              return void this.respond(client, request, { cleared: true, newClearance: !!now && now !== before, ms: Date.now() - started, title: last.title ?? "" });
+              return void this.respond(client, request, { cleared: true, newClearance: !!now && now !== before, ms: Date.now() - started, title: last.title ?? "", clicks });
             }
           }
-          this.respond(client, request, { cleared: false, newClearance: false, ms: Date.now() - started, title: last.title ?? "", reason: "timed out on the challenge" });
+          this.respond(client, request, { cleared: false, newClearance: false, ms: Date.now() - started, title: last.title ?? "", clicks, reason: clicks ? "timed out on the challenge after clicking its box" : "timed out on the challenge" });
         } finally {
           await this.callExtension({ type: "closeTab", tabId }).catch(() => {});
         }
