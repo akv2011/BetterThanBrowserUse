@@ -177,6 +177,34 @@ export const keychainWrite = (service: string, account: string, value: string): 
     p.stdin.end(`add-generic-password -s ${quote(service)} -a ${quote(account)} -U -w ${quote(value)}\n`);
   });
 
+/** A string Map kept in a JSON file, written whole (temp file, then rename) on every change. */
+class SavedMap extends Map<string, string> {
+  private readonly file: string;
+  constructor(file: string) {
+    super();
+    this.file = file;
+    try {
+      for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, string>)) super.set(k, v);
+    } catch {}
+  }
+  override set(key: string, value: string): this {
+    super.set(key, value);
+    this.save();
+    return this;
+  }
+  override delete(key: string): boolean {
+    const had = super.delete(key);
+    if (had) this.save();
+    return had;
+  }
+  private save(): void {
+    try {
+      fs.writeFileSync(`${this.file}.tmp`, JSON.stringify(Object.fromEntries(this)));
+      fs.renameSync(`${this.file}.tmp`, this.file);
+    } catch {}
+  }
+}
+
 export async function startDaemon(opts: DaemonOptions) {
   const env = opts.env ?? process.env;
   const extensionOrigin = `chrome-extension://${extensionIdFromKey(readManifest(opts.extensionDir).key)}`;
@@ -233,7 +261,10 @@ export async function startDaemon(opts: DaemonOptions) {
   // merely failed (context tearing down, createTarget race) is NEVER cached, so it is retried, not
   // poisoned. A context opened by our own --profile-directory launch is cached from the launch, with
   // no read at all (the slow, flaky part). Most connects after warm-up are pure cache hits.
-  const contextDirs = new Map<string, string>();
+  // Saved to disk: Chrome keeps its context ids across a daemon restart (the holder owns Chrome), and a fresh daemon
+  // could map a non-last-used profile's context only by opening a tab in it, which Chrome refuses, so it fell back to
+  // a command-line launch that raises Chrome. Dead ids are pruned below.
+  const contextDirs = new SavedMap(path.join(bridgeHome(env), "contexts.json"));
   // Why the last tab open into a context failed, for the resolve-failure log (a profile once
   // refused new tabs for ~2 min while it had pages, and nothing said why).
   const openErrors = new Map<string, string>();
