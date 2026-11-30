@@ -57,8 +57,8 @@ daemon per machine that holds a single extension socket per profile and serves C
   clears are fine, and a `localhost` dev server may be reset freely.
 - A Cloudflare check ("Just a moment", Turnstile) usually clears by itself in your tab within about 45 s: wait,
   do not reload. If it loops, send `Bridge.clearChallenge { url, timeoutMs? }`: the bridge opens the url in a
-  background tab no client sees, with nothing attached that a page can detect, waits for a new `cf_clearance`
-  (90 s by default) and closes it; it never brings Chrome in front. Then reload your own tab.
+  background tab no client sees, with nothing attached that a page can detect, waits until that tab shows the
+  real page (90 s by default) and closes it; it never brings Chrome in front. Then reload your own tab.
 - Input looks human by default (a curved pointer path, held presses and keys). `Bridge.setHumanInput
   { enabled: false }` turns it off for your chat when speed matters more, about 0.5 s back per click.
 

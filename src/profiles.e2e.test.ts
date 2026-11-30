@@ -34,7 +34,7 @@ const challenge = http.createServer((req, res) => {
       const why = document.visibilityState !== "visible" ? "hidden" : frames < 5 ? "no frames" : reads > 7 ? "devtools seen" : "";
       if (why) return void (document.title = "stuck: " + why);
       document.cookie = "cf_clearance=c" + Date.now() + "; path=/; max-age=600";
-      location.reload();
+      setTimeout(() => location.reload(), 1500); // Cloudflare sets the cookie, then redirects to the page a moment later
     }, 800);
   </script>`);
 });
@@ -206,7 +206,8 @@ describe("several profiles in one Chrome", () => {
       const cdp = await agent.newBrowserCDPSession();
       const pagesBefore = agent.contexts()[0].pages().length;
       const first = (await cdp.send("Bridge.clearChallenge" as "Browser.getVersion", { url, timeoutMs: 20_000 } as object)) as Record<string, unknown>;
-      expect(first, JSON.stringify(first)).toMatchObject({ cleared: true, newClearance: true });
+      // Answered once the quiet tab shows the real page, not at the first new cookie (the redirect may still be pending).
+      expect(first, JSON.stringify(first)).toMatchObject({ cleared: true, newClearance: true, title: "Real page" });
       expect(await visible(), "the user's tab stayed in front").toBe("visible");
       expect(agent.contexts()[0].pages(), "the client never saw the quiet tab").toHaveLength(pagesBefore);
       const { tabs } = (await cdp.send("Bridge.listAllTabs" as "Browser.getVersion")) as unknown as { tabs: Array<{ url: string }> };

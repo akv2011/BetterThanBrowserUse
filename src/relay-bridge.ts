@@ -1365,17 +1365,20 @@ export class ExtensionRelayBridge {
           const title = async () => (((await exec("Target.getTargetInfo").catch(() => null)) as { targetInfo?: { title?: string; url?: string } } | null)?.targetInfo ?? {});
           const before = await clearance();
           await exec("Page.navigate", { url });
+          // Done only when this tab itself shows the real page for a moment, not when the cookie first changes: the
+          // jar is the profile's, so another tab can change it, and the challenge's last redirect may still be on its
+          // way (11-30: returning at the first new cf_clearance, 1 s in, left 9% of the crawler's reloads blocked).
           let calmSince = 0;
           let last: { title?: string; url?: string } = {};
           while (Date.now() - started < timeoutMs) {
             await new Promise((r) => setTimeout(r, 500));
-            const now = await clearance();
             last = await title();
-            if (now && now !== before) return void this.respond(client, request, { cleared: true, newClearance: true, ms: Date.now() - started, title: last.title ?? "" });
-            // A page that is loaded and is not a challenge: the profile's clearance still holds.
             const calm = !!last.title && last.url !== "about:blank" && !challenge.test(last.title) && last.title !== new URL(url).host;
             calmSince = calm ? calmSince || Date.now() : 0;
-            if (calmSince && Date.now() - calmSince > 2_000) return void this.respond(client, request, { cleared: true, newClearance: false, ms: Date.now() - started, title: last.title ?? "" });
+            if (calmSince && Date.now() - calmSince >= 1_500) {
+              const now = await clearance();
+              return void this.respond(client, request, { cleared: true, newClearance: !!now && now !== before, ms: Date.now() - started, title: last.title ?? "" });
+            }
           }
           this.respond(client, request, { cleared: false, newClearance: false, ms: Date.now() - started, title: last.title ?? "", reason: "timed out on the challenge" });
         } finally {
