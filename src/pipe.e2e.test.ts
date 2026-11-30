@@ -154,6 +154,14 @@ describe("no-extension pipe mode", () => {
     }
   }, 60_000);
 
+  // A bare "404" or "500" told an agent nothing, so it reported the browser as broken and asked for help.
+  it("says why a connect is refused, and what to do", async () => {
+    const err = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-nope?client=WHY`).then(() => null, (e: Error) => e.message);
+    expect(err).toContain('no Chrome profile named "pw-nope"');
+    expect(err).toContain("Known: pw-test");
+    expect(err).toContain("sync-profiles.sh");
+  }, 30_000);
+
   it("refuses to hand one chat's tab to another chat", async () => {
     const cdp = (client: string) => chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-test?client=${client}`);
     const [a, b] = [await cdp("ADOPT_A"), await cdp("ADOPT_B")];

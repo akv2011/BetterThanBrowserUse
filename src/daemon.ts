@@ -20,7 +20,7 @@ import { launchSocketFor } from "./holder.ts";
 import { createLogger } from "./log.ts";
 import { ChromePipe } from "./pipe.ts";
 import { drivePipeProfile, LAUNCH_MARKER } from "./pipe-driver.ts";
-import { bridgeHome, chromeDir, chromeEmails, profileDirForName, profileNameForEmail } from "./profiles.ts";
+import { bridgeHome, chromeDir, chromeEmails, loadProfiles, profileDirForName, profileNameForEmail } from "./profiles.ts";
 import { type CdpExecBackend, ExtensionRelayBridge } from "./relay-bridge.ts";
 import { parseExtensionMessage } from "./relay-protocol.ts";
 
@@ -64,9 +64,12 @@ function loopbackHost(req: IncomingMessage): boolean {
   return host === "" || host === "127.0.0.1" || host === "localhost" || host === "::1";
 }
 
-function refuse(socket: Duplex, status: string): void {
-  socket.write(`HTTP/1.1 ${status}\r\n\r\n`);
-  socket.destroy();
+/** Refuse a WebSocket upgrade. Playwright prints the body in its error, so say why and what to do: a bare
+ *  "500" told an agent nothing, and it reported the browser as broken (11-27 audit, about 32 such refusals). */
+function refuse(socket: Duplex, status: string, why = ""): void {
+  const body = why ? `${why}\n` : "";
+  socket.write(`HTTP/1.1 ${status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+  socket.end();
 }
 
 function decode(data: RawData): string {
@@ -572,7 +575,10 @@ export async function startDaemon(opts: DaemonOptions) {
       // Every browser page stamps Origin on a WebSocket handshake; agent processes send none.
       if (origin) return refuse(socket, "403 Forbidden");
       const name = cdp[1];
-      if (!bridges.has(name) && !profileDirForName(name, env)) return refuse(socket, "404 Not Found");
+      if (!bridges.has(name) && !profileDirForName(name, env)) {
+        const known = [...loadProfiles(env).keys()].sort().join(", ");
+        return refuse(socket, "404 Not Found", `no Chrome profile named "${name}". Known: ${known || "none"}. Map a new one with bin/sync-profiles.sh "Profile N" (any signed-in profile also works as chrome-profile-<n>).`);
+      }
       const accept = () =>
         wss.handleUpgrade(req, socket, head, (ws) => {
           const handlers = bridgeFor(name).attachCdpClientSocket(bridgeSocket(ws), { key: url.searchParams.get("client") ?? undefined });
@@ -583,10 +589,13 @@ export async function startDaemon(opts: DaemonOptions) {
       // Full-CDP mode: finish the profile's pipe driver BEFORE upgrading, so no opening CDP
       // command from the client is dropped while setup is still running.
       if (pipe) {
-        ensurePipeProfile(name).then(accept, (err) => {
-          log.warn(`${name}: ${String(err)}`);
-          refuse(socket, "500 Internal Server Error");
-        });
+        // One retry: a profile window that is still opening or closing answers the second try.
+        ensurePipeProfile(name)
+          .catch(() => new Promise((r) => setTimeout(r, 1_000)).then(() => ensurePipeProfile(name)))
+          .then(accept, (err) => {
+            log.warn(`${name}: ${String(err)}`);
+            refuse(socket, "500 Internal Server Error", `${String(err instanceof Error ? err.message : err)} (after one retry). Chrome may be starting or the profile window closing: connect again in a few seconds; status: curl -s http://127.0.0.1:18765/status`);
+          });
       } else {
         accept();
       }
