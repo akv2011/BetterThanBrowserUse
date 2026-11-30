@@ -80,7 +80,7 @@ describe("holder: the daemon restarts, Chrome does not", () => {
 
   // A new background tab is refused while the user is in another profile, so the quiet clear keeps one parked tab;
   // a daemon restart (every code update) lost track of it and had to make a new one (11-30).
-  it("reuses the quiet clear's parked tab after a daemon restart instead of making another", async () => {
+  it("after a daemon restart, knows the profile's context and reuses the quiet clear's parked tab", async () => {
     const sock = path.join(home, "chrome.sock");
     const site = http.createServer((_req, res) => res.writeHead(200, { "Content-Type": "text/html" }).end("<title>Plain page</title>ok"));
     await new Promise<void>((r) => site.listen(0, "127.0.0.1", r));
@@ -93,14 +93,25 @@ describe("holder: the daemon restarts, Chrome does not", () => {
       await browser.close();
       return { result, parked: tabs.filter((t) => t.url === "data:text/plain,cbb-quiet").length };
     };
+    // The daemon's log, to see how the restarted daemon found the profile.
+    const logged: string[] = [];
+    const write = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      logged.push(String(chunk));
+      return (write as (...a: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof process.stderr.write;
     try {
       const first = await daemonOn(sock);
       expect(await clearOn(first.port, "Q1")).toMatchObject({ result: { cleared: true }, parked: 1 });
       await first.close();
+      logged.length = 0;
       const second = await daemonOn(sock);
       expect(await clearOn(second.port, "Q2"), "the same parked tab, not a second one").toMatchObject({ result: { cleared: true }, parked: 1 });
+      // From the saved map: with no cache a non-last-used profile could only be found by a launch that raises Chrome.
+      expect(logged.join(""), "the restarted daemon knew the profile's context").toMatch(/Default: resolved via cache/);
       await second.close();
     } finally {
+      process.stderr.write = write;
       site.close();
     }
   }, 120_000);

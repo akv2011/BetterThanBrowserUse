@@ -1383,6 +1383,8 @@ export class ExtensionRelayBridge {
         }
         const quietTab = tabId;
         const challenge = /^(just a moment|attention required|one moment|please wait|checking (your )?browser|verifying|performing security verification|security check)/i;
+        // Answered only after the tab is parked, so a caller (or the next daemon) finds it on its park page.
+        let answer: Record<string, unknown> | undefined;
         try {
           await this.ensureTabAttached(quietTab);
           const exec = (method: string, params?: unknown) => this.execCdp(quietTab, undefined, method, params);
@@ -1447,15 +1449,21 @@ export class ExtensionRelayBridge {
             if (now !== lastCookie) [lastCookie, cookieSince] = [now, Date.now()];
             const settled = Date.now() - calmSince >= settleMs && Date.now() - cookieSince >= 2_000;
             if (settled || Date.now() - calmSince >= settleMs + 15_000) {
-              return void this.respond(client, request, { cleared: true, newClearance: !!now && now !== before, ms: Date.now() - started, title: last.title ?? "", clicks });
+              return void (answer = { cleared: true, newClearance: !!now && now !== before, ms: Date.now() - started, title: last.title ?? "", clicks });
             }
           }
-          this.respond(client, request, { cleared: false, newClearance: false, ms: Date.now() - started, title: last.title ?? "", clicks, reason: clicks ? "timed out on the challenge after clicking its box" : "timed out on the challenge" });
+          answer = { cleared: false, newClearance: false, ms: Date.now() - started, title: last.title ?? "", clicks, reason: clicks ? "timed out on the challenge after clicking its box" : "timed out on the challenge" };
         } finally {
           // Park it for the next clear; close it after an idle hour.
           await this.execCdp(quietTab, undefined, "Page.navigate", { url: QUIET_PARK_URL }).catch(() => {
             if (this.quiet.tabId === quietTab) this.quiet.tabId = null; // gone: the next clear makes a new one
           });
+          // Page.navigate returns before Chrome lists the new URL; wait for it (up to 2 s) so the park page is findable.
+          for (let i = 0; i < 20 && this.quiet.tabId === quietTab; i++) {
+            const info = (await this.execCdp(quietTab, undefined, "Target.getTargetInfo").catch(() => null)) as { targetInfo?: { url?: string } } | null;
+            if (info?.targetInfo?.url === QUIET_PARK_URL) break;
+            await new Promise((r) => setTimeout(r, 100));
+          }
           this.quiet.idle = setTimeout(() => {
             if (this.quiet.tabId !== quietTab) return;
             this.quiet.tabId = null;
@@ -1463,6 +1471,7 @@ export class ExtensionRelayBridge {
           }, 60 * 60_000); // a new one may be refused while the user is in another profile, so keep it an hour
           this.quiet.idle.unref?.();
           release();
+          if (answer) this.respond(client, request, answer);
         }
         return;
       }
