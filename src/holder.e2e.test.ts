@@ -1,5 +1,6 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
@@ -75,6 +76,33 @@ describe("holder: the daemon restarts, Chrome does not", () => {
     expect(heapBytes(await b("browser_run_code_unsafe", { code: HEAP_SNAPSHOT_CODE }))).toBeGreaterThan(0);
     expect(alive()).toBe(true);
     await second.close();
+  }, 120_000);
+
+  // A new background tab is refused while the user is in another profile, so the quiet clear keeps one parked tab;
+  // a daemon restart (every code update) lost track of it and had to make a new one (11-30).
+  it("reuses the quiet clear's parked tab after a daemon restart instead of making another", async () => {
+    const sock = path.join(home, "chrome.sock");
+    const site = http.createServer((_req, res) => res.writeHead(200, { "Content-Type": "text/html" }).end("<title>Plain page</title>ok"));
+    await new Promise<void>((r) => site.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${(site.address() as { port: number }).port}/`;
+    const clearOn = async (port: number, key: string) => {
+      const browser = await chromium.connectOverCDP(`ws://127.0.0.1:${port}/cdp/pw-test?client=${key}`);
+      const cdp = await browser.newBrowserCDPSession();
+      const result = await cdp.send("Bridge.clearChallenge" as "Browser.getVersion", { url, timeoutMs: 20_000, settleMs: 1_500 } as object);
+      const { tabs } = (await cdp.send("Bridge.listAllTabs" as "Browser.getVersion")) as unknown as { tabs: Array<{ url: string }> };
+      await browser.close();
+      return { result, parked: tabs.filter((t) => t.url === "data:text/plain,cbb-quiet").length };
+    };
+    try {
+      const first = await daemonOn(sock);
+      expect(await clearOn(first.port, "Q1")).toMatchObject({ result: { cleared: true }, parked: 1 });
+      await first.close();
+      const second = await daemonOn(sock);
+      expect(await clearOn(second.port, "Q2"), "the same parked tab, not a second one").toMatchObject({ result: { cleared: true }, parked: 1 });
+      await second.close();
+    } finally {
+      site.close();
+    }
   }, 120_000);
 
   it("leaves a quit Chrome closed until a chat needs a profile, then starts it again", async () => {

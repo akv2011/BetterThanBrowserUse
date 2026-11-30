@@ -58,6 +58,9 @@ const wipesLogins = (method: string, params: Record<string, unknown> = {}): stri
   return null;
 };
 
+/** Where Bridge.clearChallenge parks its tab between clears: a page a restarted daemon can recognize and reuse. */
+const QUIET_PARK_URL = "data:text/plain,cbb-quiet";
+
 const EXTENSION_COMMAND_TIMEOUT_MS = 15_000;
 /** Message traffic keeps the MV3 service worker alive; Chrome idles it after 30 s of silence. */
 const EXTENSION_PING_INTERVAL_MS = 20_000;
@@ -293,7 +296,7 @@ export class ExtensionRelayBridge {
   // ---------------------------------------------------------------------
 
   private cdpBackend: CdpExecBackend | null = null;
-  /** Bridge.clearChallenge's parked tab: created once, reused for every clear, closed after 10 idle minutes. */
+  /** Bridge.clearChallenge's parked tab: created once, reused for every clear, closed after an idle hour. */
   private quiet: { tabId: number | null; idle: NodeJS.Timeout | null; queue: Promise<unknown> } = { tabId: null, idle: null, queue: Promise.resolve() };
 
   /** Route attach/detach/CDP through the trusted pipe instead of the extension's chrome.debugger. */
@@ -1357,7 +1360,11 @@ export class ExtensionRelayBridge {
         if (this.quiet.idle) clearTimeout(this.quiet.idle);
         // Reuse the parked tab: navigating a tab works in any profile, but Chrome creates a background tab only in the
         // last-used profile, so while the user works in another profile a new one is refused (11-30, 2 refusals in 10 min).
-        let tabId = this.quiet.tabId !== null && this.tabs.has(this.quiet.tabId) ? this.quiet.tabId : null;
+        // After a daemon restart the parked tab is still in Chrome; find it by its page instead of making a new one.
+        if (this.quiet.tabId === null || !this.tabs.has(this.quiet.tabId)) {
+          this.quiet.tabId = [...this.tabs].find(([, t]) => t.info.url === QUIET_PARK_URL && !this.clientOfTab(t))?.[0] ?? null;
+        }
+        let tabId = this.quiet.tabId;
         if (tabId === null) {
           const created = (await this.callExtension({ type: "createTab", url: "about:blank", title: "cf-clear", color: "grey", noLaunch: true }).catch((err: unknown) => ({ error: String(err) }))) as
             | { tabId?: unknown; groupId?: unknown; targetId?: unknown; error?: string }
@@ -1427,7 +1434,7 @@ export class ExtensionRelayBridge {
           while (Date.now() - started < timeoutMs) {
             await new Promise((r) => setTimeout(r, 500));
             last = await title();
-            const calm = !!last.title && last.url !== "about:blank" && !challenge.test(last.title) && last.title !== new URL(url).host;
+            const calm = !!last.title && /^https?:/.test(last.url ?? "") && !challenge.test(last.title) && last.title !== new URL(url).host;
             challengeSince = !calm && !!last.title && challenge.test(last.title) ? challengeSince || Date.now() : 0;
             if (challengeSince && Date.now() - challengeSince > 6_000 && Date.now() > nextClick && clicks < 3) {
               nextClick = Date.now() + 15_000; // let one click play out before the next
@@ -1445,15 +1452,15 @@ export class ExtensionRelayBridge {
           }
           this.respond(client, request, { cleared: false, newClearance: false, ms: Date.now() - started, title: last.title ?? "", clicks, reason: clicks ? "timed out on the challenge after clicking its box" : "timed out on the challenge" });
         } finally {
-          // Park it on a blank page for the next clear; close it after 10 idle minutes.
-          await this.execCdp(quietTab, undefined, "Page.navigate", { url: "about:blank" }).catch(() => {
+          // Park it for the next clear; close it after an idle hour.
+          await this.execCdp(quietTab, undefined, "Page.navigate", { url: QUIET_PARK_URL }).catch(() => {
             if (this.quiet.tabId === quietTab) this.quiet.tabId = null; // gone: the next clear makes a new one
           });
           this.quiet.idle = setTimeout(() => {
             if (this.quiet.tabId !== quietTab) return;
             this.quiet.tabId = null;
             void this.callExtension({ type: "closeTab", tabId: quietTab }).catch(() => {});
-          }, 10 * 60_000);
+          }, 60 * 60_000); // a new one may be refused while the user is in another profile, so keep it an hour
           this.quiet.idle.unref?.();
           release();
         }
