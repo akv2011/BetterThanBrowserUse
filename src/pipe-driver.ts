@@ -258,6 +258,18 @@ export function drivePipeProfile(opts: {
         case "listAllTabs":
           reply(seq, { tabs: await tabs() });
           return;
+        case "permissions": {
+          // Site permissions for this profile. Chrome resolves a browserContextId here only for the last-used profile
+          // (DevToolsBrowserContextManager::GetProfileById), as for new tabs, so any other profile is refused with why.
+          if (!/^Browser\.(grantPermissions|setPermission|resetPermissions)$/.test(String(msg.method))) return fail(seq, `not a permission method: ${String(msg.method)}`);
+          try {
+            reply(seq, await pipe.send(String(msg.method), { ...((msg.params as Record<string, unknown> | undefined) ?? {}), browserContextId: contextId }));
+          } catch (err) {
+            if (!String(err).includes("Failed to find browser context")) throw err;
+            fail(seq, `Chrome sets site permissions only in the profile used last, and ${email} is not it right now; open the site and answer its permission prompt in the page instead, or retry after using this profile`);
+          }
+          return;
+        }
         case "reloadExtension":
           reply(seq, {});
           return;

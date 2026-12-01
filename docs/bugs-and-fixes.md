@@ -5,6 +5,12 @@ recurring theme in the full-CDP (pipe) path is Chrome's browser-context lifecycl
 not durable, it dies when a profile's last window closes, and the daemon must never treat a cached
 or in-use context id as permanent.
 
+## Site permissions were "wasn't found" (2026-12-01)
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| A chat's `context.grantPermissions` failed with "Protocol error (Browser.grantPermissions): 'Browser.grantPermissions' wasn't found" | The bridge forwarded no Browser.* permission method | Forward `Browser.grantPermissions`, `setPermission` and `resetPermissions` over the pipe with the chat's profile context. Chromium resolves a browserContextId only for the last-used profile (content/browser/devtools/protocol/browser_handler.cc FindBrowserContext calls DevToolsBrowserContextManager::GetProfileById), so in any other profile the call fails with that reason instead. Test: profiles.e2e grants geolocation in a just-launched profile (query reads "granted", then "prompt" after clearPermissions), then expects the reason once another profile opened; red on the old code with the same "wasn't found" |
+
 ## A profile window closed mid-crawl: the quiet clear hung, then was refused (2026-12-01)
 
 | Symptom | Cause | Fix |

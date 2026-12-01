@@ -138,7 +138,7 @@ beforeAll(async () => {
   await new Promise<void>((r) => challenge.listen(0, "127.0.0.1", r));
   home = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-prof-home-"));
   udd = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-prof-udd-"));
-  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify({ "pw-a": "Default", "pw-b": "Profile 2", "pw-c": "Profile 3", "pw-d": "Profile 4", "pw-e": "Profile 5", "pw-f": "Profile 6", "pw-g": "Profile 7", "pw-h": "Profile 8", "pw-i": "Profile 9" }));
+  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify({ "pw-a": "Default", "pw-b": "Profile 2", "pw-c": "Profile 3", "pw-d": "Profile 4", "pw-e": "Profile 5", "pw-f": "Profile 6", "pw-g": "Profile 7", "pw-h": "Profile 8", "pw-i": "Profile 9", "pw-j": "Profile 10", "pw-k": "Profile 11" }));
   daemon = await startDaemon({
     port: 0,
     extensionDir: path.join(import.meta.dirname, "..", "extension"),
@@ -377,4 +377,30 @@ describe("several profiles in one Chrome", () => {
       await agent.close();
     }
   }, 120_000);
+  // A site asking for location, clipboard or notifications shows a prompt outside the page that an agent cannot press; one
+  // chat failed on context.grantPermissions with "'Browser.grantPermissions' wasn't found" (audit 11-27).
+  it("grants site permissions in the chat's profile, and says why when Chrome refuses", async () => {
+    const chat = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-j?client=PERMS`);
+    try {
+      const origin = `http://127.0.0.1:${(challenge.address() as { port: number }).port}`;
+      const page = await chat.contexts()[0].newPage();
+      await page.goto(`${origin}/permissions`);
+      const state = () => page.evaluate(async () => (await navigator.permissions.query({ name: "geolocation" })).state);
+      expect(await state()).toBe("prompt");
+      await chat.contexts()[0].grantPermissions(["geolocation"], { origin }); // opened by launch: the last-used profile
+      expect(await state()).toBe("granted");
+      await chat.contexts()[0].clearPermissions();
+      expect(await state()).toBe("prompt");
+      // Another profile opened since: Chrome finds this profile's context only while it is the last-used one.
+      const other = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-k?client=PERMS_OTHER`);
+      try {
+        await (await other.contexts()[0].newPage()).goto("data:text/html,<title>other</title>");
+        await expect(chat.contexts()[0].grantPermissions(["geolocation"], { origin })).rejects.toThrow(/only in the profile used last/);
+      } finally {
+        await other.close();
+      }
+    } finally {
+      await chat.close();
+    }
+  }, 90_000);
 });

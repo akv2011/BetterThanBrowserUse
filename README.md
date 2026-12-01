@@ -173,6 +173,9 @@ Across profiles: `cbb-fanout <name…> [--url <url>] -- "<expression>"` runs one
   debugger does; only the `--silent-debugger-extension-api` launch flag hides it.
 - `chrome://` pages and the Chrome Web Store cannot be driven by any extension.
 - A profile not signed in to Chrome cannot be identified by email; the popup says so.
+- Site permissions (`context.grantPermissions`, `Browser.setPermission`, `Browser.resetPermissions`) apply to the chat's
+  profile only while it is the profile Chrome used last (Chromium resolves a context id only for that one, as for new tabs);
+  otherwise the call fails with that reason, and the agent answers the site's prompt in the page instead.
 
 ## Tests
 

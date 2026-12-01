@@ -1550,6 +1550,18 @@ export class ExtensionRelayBridge {
         this.respond(client, request, { dir: client.owner.downloadDir, files });
         return;
       }
+      case "Browser.grantPermissions":
+      case "Browser.setPermission":
+      case "Browser.resetPermissions": {
+        // Forwarded with this profile's context (the client's own browserContextId names the bridge's single context).
+        const { browserContextId: _ignored, ...params } = (request.params ?? {}) as Record<string, unknown>;
+        try {
+          this.respond(client, request, await this.callExtension({ type: "permissions", method: request.method, params }));
+        } catch (err) {
+          this.respondError(client, request, err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
       case "Bridge.health": {
         // Is this profile usable right now? email + signedIn tell an agent to stop before it wastes
         // a task on a logged-out profile. signedIn is false for a profile with no real account.

@@ -111,7 +111,9 @@ export type RelayCommandBody =
   /** Every tab in the profile, grouped or not. Result: { tabs: RelayTabInfo[] }. */
   | { type: "listAllTabs" }
   /** Reload the extension so it runs the files now on disk. Result: {}. */
-  | { type: "reloadExtension" };
+  | { type: "reloadExtension" }
+  /** A Browser.* site-permission command for this profile's context (full-CDP mode only). Result: Chrome's result. */
+  | { type: "permissions"; method: string; params?: Record<string, unknown> };
 
 /** Keepalive probe; the extension answers with pong. */
 type RelayPingMessage = {
