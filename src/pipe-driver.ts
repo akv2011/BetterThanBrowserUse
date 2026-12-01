@@ -44,7 +44,7 @@ export function drivePipeProfile(opts: {
   strayNewTabs?: string[];
   /** Open a tab in this profile through Chrome's command line, returning it and the profile's live
    *  context. Used when Target.createTarget refuses the context, so a chat never has to reconnect. */
-  openTab?: () => Promise<{ targetId: string; contextId: string } | null>;
+  openTab?: () => Promise<{ targetId: string; contextId: string; spareId?: string } | null>;
 }): {
   contextId: string;
   ready: Promise<void>;
@@ -87,6 +87,7 @@ export function drivePipeProfile(opts: {
       if (!opened || !(await navigate(opened.targetId, url))) throw err;
       if (opened.contextId !== contextId) log.info(`${email}: context was gone; rebound to a fresh one`);
       contextId = opened.contextId;
+      if (opened.spareId) keepWarm(opened.spareId);
       return opened.targetId;
     }
   }
@@ -211,7 +212,10 @@ export function drivePipeProfile(opts: {
           // The chat now has a real tab, so the blank new-tab of a window we opened can go; the window
           // then lives exactly as long as the chat's tabs. The attach is safe from the resulting
           // targetDestroyed resync (created-tab grace here, attaching guard in the bridge).
-          for (const stray of strays.splice(0)) void pipe.send("Target.closeTarget", { targetId: stray }).catch(() => {});
+          // One stays as the profile's hidden spare for the next new tab (a launch raises Chrome); the rest close.
+          const leftover = strays.splice(0);
+          if (leftover.length) keepWarm(leftover[0]);
+          for (const stray of leftover.slice(1)) void pipe.send("Target.closeTarget", { targetId: stray }).catch(() => {});
           return; // the reply conveys the new tab; a tabs push here would race the bridge's attach
         }
         case "groupTab": {

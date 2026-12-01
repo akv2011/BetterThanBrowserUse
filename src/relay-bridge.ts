@@ -1396,7 +1396,12 @@ export class ExtensionRelayBridge {
           const exec = (method: string, params?: unknown) => this.execCdp(quietTab, undefined, method, params);
           const clearance = async () =>
             (((await exec("Network.getCookies", { urls: [url] }).catch(() => null)) as { cookies?: Array<{ name: string; value: string }> } | null)?.cookies ?? []).find((c) => c.name === "cf_clearance")?.value ?? null;
-          const title = async () => (((await exec("Target.getTargetInfo").catch(() => null)) as { targetInfo?: { title?: string; url?: string } } | null)?.targetInfo ?? {});
+          let lost = 0; // polls in a row where Chrome no longer knows the tab
+          const title = async () => {
+            const info = ((await exec("Target.getTargetInfo").catch(() => null)) as { targetInfo?: { title?: string; url?: string } } | null)?.targetInfo;
+            lost = info ? 0 : lost + 1;
+            return info ?? {};
+          };
           const before = await clearance();
           await exec("Page.navigate", { url });
           // Done only when this tab itself shows the real page for a moment, not when the cookie first changes: the
@@ -1444,6 +1449,9 @@ export class ExtensionRelayBridge {
           while (Date.now() - started < timeoutMs) {
             await new Promise((r) => setTimeout(r, 500));
             last = await title();
+            // The tab is gone, e.g. its profile's window was closed (12-01: a clear polled a dead tab for its full 151 s).
+            // Answer now, so the caller's fallback runs at once; the next clear starts a fresh tab.
+            if (lost >= 3) return void (answer = { cleared: false, newClearance: false, ms: Date.now() - started, title: "", clicks, reason: "the quiet tab closed during the clear (its profile's window was closed?); try again" });
             const calm = !!last.title && /^https?:/.test(last.url ?? "") && !challenge.test(last.title) && last.title !== new URL(url).host;
             challengeSince = !calm && !!last.title && challenge.test(last.title) ? challengeSince || Date.now() : 0;
             if (challengeSince && Date.now() - challengeSince > 6_000 && Date.now() > nextClick && pageClicks < 3) {
@@ -1451,7 +1459,7 @@ export class ExtensionRelayBridge {
               if (await clickBox().catch(() => false)) [clicks, pageClicks] = [clicks + 1, pageClicks + 1];
             } else if (pageClicks >= 3 && Date.now() > nextClick && !reloaded) {
               // Three clicks and the box still did not pass: load the page once more for a fresh check, as a person
-              // would (11-30: 2 of 136 clears timed out after 3 clicks on scribblehub).
+              // would (11-30: 2 of 136 clears timed out after 3 clicks on one site).
               reloaded = true;
               [pageClicks, challengeSince, nextClick] = [0, 0, 0];
               await exec("Page.navigate", { url });

@@ -39,6 +39,9 @@ const challenge = http.createServer((req, res) => {
       setTimeout(() => (document.cookie = "cf_jsd=passed; path=/; max-age=600"), 2500);
     </script>`);
   }
+  if (req.url?.startsWith("/never")) {
+    return void res.writeHead(200, { "Content-Type": "text/html" }).end(`<title>Just a moment...</title>`); // a check that never passes
+  }
   if (req.url?.startsWith("/stubborn")) {
     // A box that never passes on the first load of the page, whatever is clicked, and passes on a click after a reload.
     stubbornLoads++;
@@ -107,17 +110,41 @@ const profileOf = async (call: Awaited<ReturnType<typeof mcp>>): Promise<string>
   return call("browser_evaluate", { function: "() => document.getElementById('profile_path')?.textContent" });
 };
 
+/** Close a tab the way the user does, in Chrome itself (its debugging port), not through the bridge. */
+async function userClosesTab(urlPart: string): Promise<void> {
+  const [port] = fs.readFileSync(path.join(udd, "DevToolsActivePort"), "utf8").split("\n");
+  for (let i = 0; i < 40; i++) {
+    const tabs = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as Array<{ id: string; url: string }>;
+    const tab = tabs.find((t) => t.url.includes(urlPart));
+    if (tab) return void (await fetch(`http://127.0.0.1:${port}/json/close/${tab.id}`));
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error(`no tab at ${urlPart}`);
+}
+
+/** Collect the daemon's log lines (it logs to this process's stderr) until restore(). */
+function captureLog(): { logged: string[]; restore: () => void } {
+  const logged: string[] = [];
+  const write = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    logged.push(String(chunk));
+    return (write as (...a: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stderr.write;
+  return { logged, restore: () => void (process.stderr.write = write) };
+}
+
 beforeAll(async () => {
   display = await ensureDisplay();
   await new Promise<void>((r) => challenge.listen(0, "127.0.0.1", r));
   home = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-prof-home-"));
   udd = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-prof-udd-"));
-  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify({ "pw-a": "Default", "pw-b": "Profile 2", "pw-c": "Profile 3", "pw-d": "Profile 4" }));
+  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify({ "pw-a": "Default", "pw-b": "Profile 2", "pw-c": "Profile 3", "pw-d": "Profile 4", "pw-e": "Profile 5", "pw-f": "Profile 6", "pw-g": "Profile 7", "pw-h": "Profile 8", "pw-i": "Profile 9" }));
   daemon = await startDaemon({
     port: 0,
     extensionDir: path.join(import.meta.dirname, "..", "extension"),
     env: { ...process.env, CBB_HOME: home, CBB_CHROME_DIR: udd },
-    pipe: { chromeBinary: chromium.executablePath(), userDataDir: udd, extraArgs: ["--no-first-run", "about:blank"] },
+    // The debugging port lets a test act as the user, straight in Chrome (userClosesTab).
+    pipe: { chromeBinary: chromium.executablePath(), userDataDir: udd, extraArgs: ["--no-first-run", "--remote-debugging-port=0", "about:blank"] },
   });
 }, 60_000);
 
@@ -174,12 +201,10 @@ describe("several profiles in one Chrome", () => {
 
   it("keeps a profile warm after an agent closes its only tab, so the next agent reuses it", async () => {
     const cdp = (client: string) => chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-d?client=${client}`);
-    const targetOf = async (page: import("playwright-core").Page) =>
-      ((await (await page.context().newCDPSession(page)).send("Target.getTargetInfo")) as { targetInfo: { targetId: string } }).targetInfo.targetId;
     const first = await cdp("WARM_1");
     const page1 = await first.contexts()[0].newPage();
     await page1.goto("data:text/html,<title>first</title>");
-    const firstTarget = await targetOf(page1);
+    const { logged, restore } = captureLog();
     await page1.close(); // the profile's only tab: before the warm spare, Chrome unloaded the profile here
     expect(page1.isClosed()).toBe(true);
     await first.close();
@@ -191,8 +216,9 @@ describe("several profiles in one Chrome", () => {
       const page2 = await second.contexts()[0].newPage();
       await page2.goto("data:text/html,<title>second</title>");
       expect(await page2.title()).toBe("second");
-      expect(await targetOf(page2)).toBe(firstTarget); // same tab, reused: no relaunch of the profile
+      expect(logged.join(""), "a kept tab was reused: no relaunch of the profile").not.toMatch(/"Profile 4" by launch/);
     } finally {
+      restore();
       await second.close();
     }
   }, 60_000);
@@ -200,9 +226,10 @@ describe("several profiles in one Chrome", () => {
   it("opens an agent's tab behind the user's, the agent can still click in it, and a check clears unseen", async () => {
     // The user's tab over raw CDP: the bridge (and Playwright) turn on focus emulation, which reports every
     // tab they drive as visible, so only a tab with emulation turned back off shows whether it is in front.
-    const user = await rawClient(`ws://127.0.0.1:${daemon.port}/cdp/pw-a?client=USER_TAB`);
-    const raw = await rawClient(`ws://127.0.0.1:${daemon.port}/cdp/pw-a?client=RAW_AGENT`);
-    const agent = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-a?client=AGENT_TAB`);
+    // A profile no other test opened, so the user's tab is the front tab of a window of its own, not a hidden spare.
+    const user = await rawClient(`ws://127.0.0.1:${daemon.port}/cdp/pw-g?client=USER_TAB`);
+    const raw = await rawClient(`ws://127.0.0.1:${daemon.port}/cdp/pw-g?client=RAW_AGENT`);
+    const agent = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-g?client=AGENT_TAB`);
     try {
       const userSession = await user.open("data:text/html,<title>user</title>");
       await user.send("Emulation.setFocusEmulationEnabled", { enabled: false }, userSession);
@@ -262,7 +289,7 @@ describe("several profiles in one Chrome", () => {
 
       // Chrome makes a background tab only in the last-used profile; with another profile in use, the clear reuses its
       // parked tab instead of being refused (11-30: refused twice in 10 minutes while the user worked in another profile).
-      const other = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-b?client=OTHER_PROFILE`);
+      const other = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-h?client=OTHER_PROFILE`); // opened by launch: now the last-used one
       try {
         await (await other.contexts()[0].newPage()).goto("data:text/html,<title>other profile</title>");
         const fresh = `http://127.0.0.1:${(challenge.address() as { port: number }).port}/novel/3`;
@@ -281,12 +308,7 @@ describe("several profiles in one Chrome", () => {
   // user's app (12-01: a chat opening and closing tabs in another profile raised it 3 times in 2 minutes). A closed tab is
   // kept as that profile's spare, even with other tabs open, and the next tab reuses it.
   it("reuses a closed tab for the next one in a profile that is not the last-used one, without a launch", async () => {
-    const logged: string[] = [];
-    const write = process.stderr.write.bind(process.stderr);
-    process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
-      logged.push(String(chunk));
-      return (write as (...a: unknown[]) => boolean)(chunk, ...rest);
-    }) as typeof process.stderr.write;
+    const { logged, restore } = captureLog();
     const cdp = (name: string, client: string) => chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/${name}?client=${client}`);
     const first = await cdp("pw-c", "SPARE_1");
     const other = await cdp("pw-b", "SPARE_OTHER");
@@ -306,9 +328,53 @@ describe("several profiles in one Chrome", () => {
       expect(logged.join(""), "no launch, so Chrome was not raised").not.toMatch(/"Profile 3" by launch/);
       await second.close();
     } finally {
-      process.stderr.write = write;
+      restore();
       await first.close();
       await other.close();
     }
   }, 90_000);
+  // 12-01: a profile's window closed mid-crawl, the crawler's reconnect reopened it by launch, and the next quiet clear
+  // was refused ("no background tab in this profile right now"), so the crawl fell back to a plain tab that raised
+  // Chrome again. A launch now opens a hidden spare beside the chat's tab, and the quiet tab takes it.
+  it("gives the next quiet clear a tab after a launch reopened the profile, without a second launch", async () => {
+    const { logged, restore } = captureLog();
+    const cdp = (name: string, client: string) => chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/${name}?client=${client}`);
+    const crawler = await cdp("pw-e", "RELAUNCHED");
+    const other = await cdp("pw-f", "RELAUNCH_OTHER");
+    try {
+      expect(logged.join(""), "the profile was opened by launch").toMatch(/"Profile 5" by launch/);
+      await (await crawler.contexts()[0].newPage()).goto("data:text/html,<title>crawler</title>");
+      // A launch in another profile makes it the last-used one, so Chrome now refuses new tabs in pw-e's context.
+      await (await other.contexts()[0].newPage()).goto("data:text/html,<title>other</title>");
+      logged.length = 0;
+      const url = `http://127.0.0.1:${(challenge.address() as { port: number }).port}/relaunched/1`;
+      const session = await crawler.newBrowserCDPSession();
+      const cleared = (await session.send("Bridge.clearChallenge" as "Browser.getVersion", { url, timeoutMs: 20_000 } as object)) as Record<string, unknown>;
+      expect(cleared, JSON.stringify(cleared)).toMatchObject({ cleared: true, newClearance: true, title: "Real page" });
+      expect(logged.join(""), "no second launch, so Chrome was not raised").not.toMatch(/"Profile 5" by launch/);
+    } finally {
+      restore();
+      await crawler.close();
+      await other.close();
+    }
+  }, 90_000);
+  // 12-01: the profile's window closed during a clear, and the clear polled its dead tab until its 151 s timeout before the
+  // crawl could fall back. It now answers within seconds, and the next clear opens a fresh tab.
+  it("answers at once when the quiet tab closes during a clear", async () => {
+    const agent = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-i?client=CLOSED_QUIET`);
+    try {
+      await (await agent.contexts()[0].newPage()).goto("data:text/html,<title>agent</title>");
+      const session = await agent.newBrowserCDPSession();
+      const port = (challenge.address() as { port: number }).port;
+      const clearing = session.send("Bridge.clearChallenge" as "Browser.getVersion", { url: `http://127.0.0.1:${port}/never/1`, timeoutMs: 60_000 } as object);
+      await userClosesTab("/never/1");
+      const gone = (await clearing) as Record<string, unknown>;
+      expect(gone, JSON.stringify(gone)).toMatchObject({ cleared: false, reason: expect.stringMatching(/quiet tab closed/) });
+      expect(gone.ms as number).toBeLessThan(15_000);
+      const next = (await session.send("Bridge.clearChallenge" as "Browser.getVersion", { url: `http://127.0.0.1:${port}/novel/9`, timeoutMs: 20_000 } as object)) as Record<string, unknown>;
+      expect(next, JSON.stringify(next)).toMatchObject({ cleared: true, newClearance: true, title: "Real page" });
+    } finally {
+      await agent.close();
+    }
+  }, 120_000);
 });

@@ -342,17 +342,27 @@ export async function startDaemon(opts: DaemonOptions) {
   // that is not the last-used one (a profile refused new tabs whenever another profile's window
   // opened). A unique data: URL marks the tab, so its context is that profile's, exactly: no
   // correlating "the context that appeared after the launch", which another window could fake.
-  const openTabByLaunch = async (wantDir: string, wantPath: string): Promise<{ targetId: string; contextId: string } | null> => {
+  // It opens a second tab as well, kept as the profile's hidden spare: a launch brings Chrome in front, and with the spare
+  // the next new tab in this profile (a chat's, or the quiet clear's) needs no second launch (12-01: after a profile
+  // was reopened by launch, the next quiet clear was refused and its fallback raised Chrome again).
+  const openTabByLaunch = async (wantDir: string, wantPath: string): Promise<{ targetId: string; contextId: string; spareId?: string } | null> => {
     if (!pipe) return null;
     const marker = `${LAUNCH_MARKER}${crypto.randomUUID()}</title>`;
+    const spareMarker = `${LAUNCH_MARKER}${crypto.randomUUID()}</title>`;
     log.info(`opening a tab in profile "${wantDir}" by launch`);
-    spawn(opts.pipe?.chromeBinary ?? CHROME_BIN, [`--user-data-dir=${opts.pipe?.userDataDir}`, `--profile-directory=${wantDir}`, marker], { detached: true, stdio: "ignore" }).unref();
+    spawn(opts.pipe?.chromeBinary ?? CHROME_BIN, [`--user-data-dir=${opts.pipe?.userDataDir}`, `--profile-directory=${wantDir}`, marker, spareMarker], { detached: true, stdio: "ignore" }).unref();
     for (let i = 0; i < 200; i++) {
       await new Promise((r) => setTimeout(r, 50)); // the fastest launch lands in about 0.2 s
-      const tab = (await pipe.pageTargets()).find((p) => p.url === marker);
+      const pages = await pipe.pageTargets();
+      const tab = pages.find((p) => p.url === marker);
       if (tab?.browserContextId) {
         contextDirs.set(tab.browserContextId, wantPath);
-        return { targetId: tab.targetId, contextId: tab.browserContextId };
+        let spare = pages.find((p) => p.url === spareMarker);
+        for (let j = 0; j < 20 && !spare; j++) {
+          await new Promise((r) => setTimeout(r, 100));
+          spare = (await pipe.pageTargets()).find((p) => p.url === spareMarker);
+        }
+        return { targetId: tab.targetId, contextId: tab.browserContextId, ...(spare ? { spareId: spare.targetId } : {}) };
       }
     }
     return null;
@@ -395,7 +405,7 @@ export async function startDaemon(opts: DaemonOptions) {
       how = "launch";
       const opened = await openTabByLaunch(wantDir, wantPath);
       ctx = opened?.contextId ?? null;
-      strays = opened ? [opened.targetId] : [];
+      strays = opened ? [opened.targetId, ...(opened.spareId ? [opened.spareId] : [])] : [];
     }
     if (!ctx) {
       const pages = await pipe.pageTargets().catch(() => []);

@@ -5,6 +5,12 @@ recurring theme in the full-CDP (pipe) path is Chrome's browser-context lifecycl
 not durable, it dies when a profile's last window closes, and the daemon must never treat a cached
 or in-use context id as permanent.
 
+## A profile window closed mid-crawl: the quiet clear hung, then was refused (2026-12-01)
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| A `Bridge.clearChallenge` returned "timed out on the challenge" after 151 s with 0 clicks; the next one was refused "no background tab in this profile right now (Error: Failed to find browser context ...)", and the crawler fell back to a plain tab, which raised Chrome | The profile's whole browser context died (its window closed; Chrome kept running), taking the crawler's tab and the parked quiet tab with it. The clear kept polling the dead tab until its timeout. The crawler's reconnect reopened the profile by launch (raising Chrome once); the new context had no parked tab, and Chrome makes a background tab only in the last-used profile | A launch opens a second marker tab and keeps it as the profile's hidden spare, so the next new tab or quiet tab takes it with no second launch. A clear whose tab is gone (3 failed `Target.getTargetInfo` polls) answers at once: "the quiet tab closed during the clear (its profile's window was closed?); try again". Tests: profiles.e2e "gives the next quiet clear a tab after a launch reopened the profile" (red on the old code with the same refusal) and "answers at once when the quiet tab closes during a clear" (the test closes the tab in Chrome through its debugging port; red on the old code at the full 60 s timeout) |
+
 ## A Chrome opened from the Dock ran on the profile before the holder quit it (2026-11-27)
 
 | Symptom | Cause | Fix |
