@@ -40,8 +40,9 @@ export type HolderOptions = {
   launchAtStart?: boolean;
 };
 
-/** Chrome's own data dir on macOS; in full-CDP mode a symlink to the holder's dir. */
-const DEFAULT_DIR = path.join(os.homedir(), "Library", "Application Support", "Google", "Chrome");
+/** The browser's own data dir on macOS (Chrome's unless CBB_DEFAULT_DIR names another, e.g. Brave's); in full-CDP
+ *  mode a symlink to the holder's dir. */
+const DEFAULT_DIR = process.env.CBB_DEFAULT_DIR || path.join(os.homedir(), "Library", "Application Support", "Google", "Chrome");
 const realpath = (p: string): string => {
   try {
     return fs.realpathSync(p);

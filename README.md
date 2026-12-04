@@ -167,6 +167,14 @@ Across profiles: `cbb-fanout <name…> [--url <url>] -- "<expression>"` runs one
    the bridge, so a `/mcp reconnect` fixes them without a restart.
 5. Status: `curl -s http://127.0.0.1:18765/status`. Log: `~/.chrome-profile-bridge/daemon.log`.
 
+- Brave: `CBB_BROWSER=brave bin/full-cdp.sh` sets up a second, separate instance for Brave (Chromium-based)
+  next to Chrome's: Brave's data moves to `~/BraveData` (its default path becomes a link to it, so the Dock
+  still opens the same profile), its own holder and daemon on port 18766, state in the install folder's
+  `brave/` subfolder, the same installed code. Brave closes once and reopens with its tabs. Its profile is
+  `pw-brave` (`profiles.json` in that folder); `CBB_BROWSER=brave bin/use-bridge.sh pw-brave` adds the MCP
+  entry with `CBB_PORT=18766`. Brave's own remote-debugging switch (chrome://inspect) asks for a click on every
+  connection; the holder's pipe does not. Status: `curl -s http://127.0.0.1:18766/status`.
+
 ## Limits
 
 - Chrome shows "started debugging this browser" while a client drives a tab. Every extension
