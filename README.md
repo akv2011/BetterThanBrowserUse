@@ -1,4 +1,6 @@
-# chrome-profile-bridge
+# BetterThanBrowserUse
+
+Formerly `chrome-profile-bridge`; the install folder (`~/.chrome-profile-bridge`) and launchd labels keep that name, so existing installs need no change.
 
 A local daemon that lets CDP clients (Playwright, Claude Code, any MCP that speaks
 `--cdp-endpoint`) drive your real, signed-in Chrome profiles. No approval click per connection,
