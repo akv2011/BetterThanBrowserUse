@@ -54,6 +54,9 @@ daemon per machine that holds a single extension socket per profile and serves C
 - `Bridge.saveSecret { service, account, value? }` stores a password in the Keychain (no value: a strong one is
   generated for a sign-up); `Bridge.typeSecret { id, service, account }` types one into a snapshot element. Values
   are never returned or logged. Name the service by the site's host without `www.`.
+- `bin/import-brave-logins HOST...` copies Brave's saved logins for those hosts into those Keychain items, so
+  `Bridge.signIn` works from a background tab, where Brave's saved-login dropdown never opens (it opens only in a
+  visible tab). No argument lists the hosts; values stay in memory and existing items are kept.
 - Calls that would sign the user out of a site in their real profile are refused: clearing every cookie,
   deleting or expiring a site's cookies, clearing a site's `cookies`, `local_storage` or `indexeddb`. Cache
   clears are fine, a `localhost` dev server may be reset freely, and Cloudflare's own cookies (`cf_clearance`,

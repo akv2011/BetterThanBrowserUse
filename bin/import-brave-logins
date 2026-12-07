@@ -1,0 +1,67 @@
+#!/usr/bin/env node
+// Copy Brave's saved logins into the Keychain items that Bridge.signIn and Bridge.typeSecret read
+// (service = the site's host without "www.", account = the saved username), so an agent can sign in from a
+// background tab, where Brave's own saved-login dropdown never opens.
+//
+//   import-brave-logins                 list the hosts that have a saved login; change nothing
+//   import-brave-logins HOST [HOST...]  copy those hosts' logins (one macOS prompt for "Brave Safe Storage": Allow)
+//   import-brave-logins --all           copy every saved login
+//
+// Passwords stay in memory: they go to `security -i` on stdin and are never printed, logged or written to a
+// file. An item that already exists is kept, not overwritten. Copies are readable by `security` without a
+// prompt (the same as Bridge.saveSecret), so copy only the sites an agent must sign in to.
+import { execFileSync, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import os from "node:os";
+
+const db = process.env.BRAVE_LOGIN_DATA || `${os.homedir()}/BraveData/Default/Login Data`;
+const hex = (h) => Buffer.from(h, "hex");
+const rows = execFileSync(
+  "/usr/bin/sqlite3",
+  [`file:${db}?immutable=1`, "select signon_realm, hex(username_value), hex(password_value) from logins where blacklisted_by_user = 0 and scheme = 0"],
+  { encoding: "utf8", maxBuffer: 64 << 20 },
+)
+  .split("\n")
+  .filter(Boolean)
+  .map((line) => {
+    const [realm, user, pass] = line.split("|");
+    let host = "";
+    try { host = new URL(realm).hostname.replace(/^www\./, ""); } catch {}
+    return { host, account: hex(user).toString("utf8"), sealed: hex(pass) };
+  })
+  .filter((r) => r.host);
+
+const args = process.argv.slice(2);
+if (!args.length) {
+  const byHost = new Map();
+  for (const r of rows) byHost.set(r.host, (byHost.get(r.host) ?? 0) + 1);
+  for (const [host, n] of [...byHost].sort()) console.log(`${host}\t${n}`);
+  console.log(`${byHost.size} hosts. Copy some with: import-brave-logins HOST [HOST...]`);
+  process.exit(0);
+}
+const wanted = args.includes("--all") ? rows : rows.filter((r) => args.includes(r.host));
+if (!wanted.length) { console.error("no saved login for those hosts (run with no arguments to list them)"); process.exit(1); }
+
+// macOS asks the user once here; the answer is the only grant this needs.
+const storage = execFileSync("/usr/bin/security", ["find-generic-password", "-s", "Brave Safe Storage", "-a", "Brave", "-w"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).replace(/\n$/, "");
+const key = crypto.pbkdf2Sync(storage, "saltysalt", 1003, 16, "sha1");
+const open = (sealed) => {
+  if (sealed.subarray(0, 3).toString() !== "v10") return null;
+  try {
+    const d = crypto.createDecipheriv("aes-128-cbc", key, Buffer.alloc(16, 0x20));
+    return Buffer.concat([d.update(sealed.subarray(3)), d.final()]).toString("utf8");
+  } catch { return null; }
+};
+const exists = (service, account) => spawnSync("/usr/bin/security", ["find-generic-password", "-s", service, "-a", account], { stdio: "ignore" }).status === 0;
+const quote = (v) => `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+
+const count = { copied: 0, kept: 0, noUsername: 0, unreadable: 0, failed: 0 };
+for (const r of wanted) {
+  if (!r.account) { count.noUsername++; continue; }
+  if (exists(r.host, r.account)) { count.kept++; continue; }
+  const value = open(r.sealed);
+  if (!value) { count.unreadable++; continue; }
+  spawnSync("/usr/bin/security", ["-i"], { input: `add-generic-password -s ${quote(r.host)} -a ${quote(r.account)} -w ${quote(value)}\n`, stdio: ["pipe", "ignore", "ignore"] });
+  if (exists(r.host, r.account)) { count.copied++; console.log(`copied ${r.host} (${r.account})`); } else count.failed++;
+}
+console.log(JSON.stringify(count));
