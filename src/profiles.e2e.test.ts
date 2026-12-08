@@ -336,6 +336,41 @@ describe("several profiles in one Chrome", () => {
   // 12-01: a profile's window closed mid-crawl, the crawler's reconnect reopened it by launch, and the next quiet clear
   // was refused ("no background tab in this profile right now"), so the crawl fell back to a plain tab that raised
   // Chrome again. A launch now opens a hidden spare beside the chat's tab, and the quiet tab takes it.
+  // 12-08: a day of slow portals left 22 spinning cbb-warm tabs, hidden from every chat: a spare whose
+  // navigation missed its deadline left the pool but stayed open. Counted in Chrome itself, as the user sees them.
+  it("closes a spare tab whose navigation times out instead of leaving it open and hidden", async () => {
+    const [port] = fs.readFileSync(path.join(udd, "DevToolsActivePort"), "utf8").split("\n");
+    const warmTabs = async () =>
+      ((await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as Array<{ url: string }>).filter((t) => t.url.includes("cbb-warm")).length;
+    const browser = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-i?client=LEAK_1`);
+    try {
+      const keep = await browser.contexts()[0].newPage();
+      await keep.goto("data:text/html,<title>keep</title>");
+      // 1) Parking a closed tab as the spare times out.
+      const parked = await browser.contexts()[0].newPage();
+      await parked.goto("data:text/html,<title>parked</title>");
+      const before = await warmTabs();
+      process.env.CBB_NAVIGATE_MS = "1";
+      await parked.close();
+      await new Promise((r) => setTimeout(r, 3_000));
+      expect(await warmTabs(), "the spare that missed its deadline was closed").toBe(before);
+      // 2) Reusing a parked spare for a new tab times out.
+      delete process.env.CBB_NAVIGATE_MS;
+      const spare = await browser.contexts()[0].newPage();
+      await spare.goto("data:text/html,<title>spare</title>");
+      await spare.close();
+      await expect.poll(warmTabs, { timeout: 10_000 }).toBe(before + 1);
+      process.env.CBB_NAVIGATE_MS = "1";
+      const next = await browser.contexts()[0].newPage();
+      delete process.env.CBB_NAVIGATE_MS;
+      await next.goto("data:text/html,<title>next</title>");
+      expect(await next.title()).toBe("next");
+      await expect.poll(warmTabs, { timeout: 10_000, message: "the spare that missed its deadline was closed" }).toBe(before);
+    } finally {
+      delete process.env.CBB_NAVIGATE_MS;
+      await browser.close();
+    }
+  }, 90_000);
   it("gives the next quiet clear a tab after a launch reopened the profile, without a second launch", async () => {
     const { logged, restore } = captureLog();
     const cdp = (name: string, client: string) => chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/${name}?client=${client}`);

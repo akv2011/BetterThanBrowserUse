@@ -30,6 +30,7 @@ export const LAUNCH_MARKER = "data:text/html,<title>cbb-";
 // An hour: a new tab in a profile that is not Chrome's last-used one can be made only by a command-line launch, which
 // raises Chrome over the user's app (12-01: a chat opening and closing tabs in another profile raised it 3 times in 2 minutes).
 const warmMs = () => Number(process.env.CBB_WARM_MS ?? 60 * 60_000);
+const navigateMs = () => Number(process.env.CBB_NAVIGATE_MS ?? 10_000);
 const WARM_URL = `${LAUNCH_MARKER}warm</title>`;
 
 /** Attach one profile to the bridge, driven by the shared pipe and scoped to `contextId`. */
@@ -74,8 +75,11 @@ export function drivePipeProfile(opts: {
    *  launch goes first, and a refused createTarget opens one by launch, which works for any profile. */
   async function createInContext(url: string, noLaunch = false): Promise<string> {
     const spare = strays.shift();
-    // A warm tab still blanking must finish first, or the blank page could land over the chat's URL.
-    if (spare && (await (blanking.get(spare) ?? true)) && (await navigate(spare, url))) return spare;
+    if (spare) {
+      // A warm tab still blanking must finish first, or the blank page could land over the chat's URL.
+      if ((await (blanking.get(spare) ?? true)) && (await navigate(spare, url))) return spare;
+      closeQuietly(spare); // still open when its navigation timed out: left, such tabs piled up hidden (12-08)
+    }
     try {
       // background: a foreground tab switched the user's window to it and, on macOS, pulled Chrome in
       // front of the app the user was in, once per agent tab (11-10). Like the extension's active: false.
@@ -110,7 +114,11 @@ export function drivePipeProfile(opts: {
       tid,
       navigate(tid, WARM_URL).then((ok) => {
         blanking.delete(tid);
-        if (!ok && strays.includes(tid)) strays.splice(strays.indexOf(tid), 1);
+        if (ok) return ok;
+        // A busy or slow tab can miss the blanking deadline and stay open, out of the pool and so never
+        // closed: 22 spinning cbb-warm tabs after a day of slow portals (12-08).
+        if (strays.includes(tid)) strays.splice(strays.indexOf(tid), 1);
+        closeQuietly(tid);
         return ok;
       }),
     );
@@ -122,11 +130,13 @@ export function drivePipeProfile(opts: {
     }, warmMs()).unref();
   }
 
-  /** Point a tab the daemon opened at the chat's URL. False if the tab is gone. */
+  const closeQuietly = (tid: string) => void pipe.send("Target.closeTarget", { targetId: tid }).catch(() => {});
+
+  /** Point a tab the daemon opened at the chat's URL. False if the tab is gone or did not start loading in time. */
   async function navigate(tid: string, url: string): Promise<boolean> {
     try {
       const sessionId = await pipe.attach(tid, 5_000);
-      await pipe.send("Page.navigate", { url }, sessionId, 10_000);
+      await pipe.send("Page.navigate", { url }, sessionId, navigateMs());
       void pipe.detach(sessionId);
       return true;
     } catch {
