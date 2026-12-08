@@ -73,13 +73,17 @@ export function drivePipeProfile(opts: {
    *  context only while it is the last-used profile (DevToolsBrowserContextManager::GetProfileById), and
    *  any other profile's window becoming active changes that. So a tab the daemon already opened by
    *  launch goes first, and a refused createTarget opens one by launch, which works for any profile. */
+  let createPath = ""; // how the last createTab got its tab, for the slow-tab log line
   async function createInContext(url: string, noLaunch = false): Promise<string> {
     const spare = strays.shift();
+    createPath = spare ? "spare" : "";
     if (spare) {
       // A warm tab still blanking must finish first, or the blank page could land over the chat's URL.
       if ((await (blanking.get(spare) ?? true)) && (await navigate(spare, url))) return spare;
       closeQuietly(spare); // still open when its navigation timed out: left, such tabs piled up hidden (12-08)
+      createPath = "spare failed, then ";
     }
+    createPath += "createTarget";
     try {
       // background: a foreground tab switched the user's window to it and, on macOS, pulled Chrome in
       // front of the app the user was in, once per agent tab (11-10). Like the extension's active: false.
@@ -87,6 +91,7 @@ export function drivePipeProfile(opts: {
     } catch (err) {
       // noLaunch: a command-line launch raises Chrome over the user's app, which a quiet tab must never do.
       if (noLaunch || !opts.openTab || !String(err).includes("Failed to find browser context")) throw err;
+      createPath += " refused, then launch";
       const opened = await opts.openTab();
       if (!opened || !(await navigate(opened.targetId, url))) throw err;
       if (opened.contextId !== contextId) log.info(`${email}: context was gone; rebound to a fresh one`);
@@ -209,7 +214,10 @@ export function drivePipeProfile(opts: {
           toBridge?.onMessage(JSON.stringify({ type: "pong" }));
           return;
         case "createTab": {
+          const started = Date.now();
           const tid = await createInContext(String(msg.url ?? "about:blank"), msg.noLaunch === true);
+          // The bridge gives up on createTab after 15 s and the late tab is lost to the chat (12-08).
+          if (Date.now() - started > 5_000) log.warn(`${email}: new tab took ${Date.now() - started} ms (${createPath})`);
           // A tab listing may already have given this target an id: Chrome lists a just-launched tab with
           // an empty URL at times, which the marker filter misses. A second id for the same target vanished
           // on the next sync, so the chat lost its first page and the tab sat in no group.
