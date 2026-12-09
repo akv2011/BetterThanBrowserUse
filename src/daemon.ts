@@ -19,7 +19,7 @@ import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { launchSocketFor } from "./holder.ts";
 import { createLogger } from "./log.ts";
 import { ChromePipe } from "./pipe.ts";
-import { drivePipeProfile, LAUNCH_MARKER } from "./pipe-driver.ts";
+import { drivePipeProfile, LAUNCH_MARKER, WARM_URL } from "./pipe-driver.ts";
 import { bridgeHome, chromeDir, chromeEmails, loadProfiles, profileDirForName, profileNameForEmail } from "./profiles.ts";
 import { type CdpExecBackend, ExtensionRelayBridge } from "./relay-bridge.ts";
 import { parseExtensionMessage } from "./relay-protocol.ts";
@@ -344,25 +344,28 @@ export async function startDaemon(opts: DaemonOptions) {
   // correlating "the context that appeared after the launch", which another window could fake.
   // It opens a second tab as well, kept as the profile's hidden spare: a launch brings Chrome in front, and with the spare
   // the next new tab in this profile (a chat's, or the quiet clear's) needs no second launch (12-01: after a profile
-  // was reopened by launch, the next quiet clear was refused and its fallback raised Chrome again).
+  // was reopened by launch, the next quiet clear was refused and its fallback raised Chrome again). The spare comes from
+  // Target.createTarget, which works now that the launch made this profile the last-used one: a second launch URL was
+  // found by polling for 2 s, and a slower one stayed open for good as a window titled cbb-<uuid> (12-09).
   const openTabByLaunch = async (wantDir: string, wantPath: string): Promise<{ targetId: string; contextId: string; spareId?: string } | null> => {
     if (!pipe) return null;
     const marker = `${LAUNCH_MARKER}${crypto.randomUUID()}</title>`;
-    const spareMarker = `${LAUNCH_MARKER}${crypto.randomUUID()}</title>`;
     log.info(`opening a tab in profile "${wantDir}" by launch`);
-    spawn(opts.pipe?.chromeBinary ?? CHROME_BIN, [`--user-data-dir=${opts.pipe?.userDataDir}`, `--profile-directory=${wantDir}`, marker, spareMarker], { detached: true, stdio: "ignore" }).unref();
+    spawn(opts.pipe?.chromeBinary ?? CHROME_BIN, [`--user-data-dir=${opts.pipe?.userDataDir}`, `--profile-directory=${wantDir}`, marker], { detached: true, stdio: "ignore" }).unref();
     for (let i = 0; i < 200; i++) {
       await new Promise((r) => setTimeout(r, 50)); // the fastest launch lands in about 0.2 s
       const pages = await pipe.pageTargets();
       const tab = pages.find((p) => p.url === marker);
       if (tab?.browserContextId) {
         contextDirs.set(tab.browserContextId, wantPath);
-        let spare = pages.find((p) => p.url === spareMarker);
-        for (let j = 0; j < 20 && !spare; j++) {
-          await new Promise((r) => setTimeout(r, 100));
-          spare = (await pipe.pageTargets()).find((p) => p.url === spareMarker);
+        let spareId: string | undefined;
+        for (let j = 0; j < 20 && !spareId; j++) { // the launched window can take a moment to become the last-used one
+          spareId = await pipe
+            .send("Target.createTarget", { url: WARM_URL, browserContextId: tab.browserContextId, background: true }, undefined, 5_000)
+            .then((r) => (r as { targetId: string }).targetId, () => undefined);
+          if (!spareId) await new Promise((r) => setTimeout(r, 100));
         }
-        return { targetId: tab.targetId, contextId: tab.browserContextId, ...(spare ? { spareId: spare.targetId } : {}) };
+        return { targetId: tab.targetId, contextId: tab.browserContextId, ...(spareId ? { spareId } : {}) };
       }
     }
     return null;

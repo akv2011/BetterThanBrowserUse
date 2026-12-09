@@ -52,6 +52,13 @@ const challenge = http.createServer((req, res) => {
       addEventListener("message", (e) => { if (e.data !== "passed" || !${pass}) return; document.cookie = "cf_clearance=s" + Date.now() + "; path=" + location.pathname + "; max-age=600"; setTimeout(() => location.reload(), 1000); });
     </script>`);
   }
+  if (req.url?.startsWith("/popper")) {
+    // Every click opens one more popup, the way an ad script on a crawled page does.
+    return void res.writeHead(200, { "Content-Type": "text/html" }).end(`<title>popper</title><button id="b" style="width:200px;height:80px">go</button><script>
+      let n = 0; document.getElementById("b").onclick = () => window.open("/popup-ad?" + ++n, "_blank", "popup");
+    </script>`);
+  }
+  if (req.url?.startsWith("/popup-ad")) return void res.writeHead(200, { "Content-Type": "text/html" }).end("<title>popup-ad</title>");
   if (req.url?.startsWith("/interactive")) {
     // "Verify you are human": the box sits in an iframe inside a closed shadow root, and nothing passes until it is clicked.
     return void res.writeHead(200, { "Content-Type": "text/html" }).end(`<title>Just a moment...</title><div id="host"></div><script>
@@ -138,7 +145,7 @@ beforeAll(async () => {
   await new Promise<void>((r) => challenge.listen(0, "127.0.0.1", r));
   home = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-prof-home-"));
   udd = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-prof-udd-"));
-  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify({ "pw-a": "Default", "pw-b": "Profile 2", "pw-c": "Profile 3", "pw-d": "Profile 4", "pw-e": "Profile 5", "pw-f": "Profile 6", "pw-g": "Profile 7", "pw-h": "Profile 8", "pw-i": "Profile 9", "pw-j": "Profile 10", "pw-k": "Profile 11" }));
+  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify({ "pw-a": "Default", "pw-b": "Profile 2", "pw-c": "Profile 3", "pw-d": "Profile 4", "pw-e": "Profile 5", "pw-f": "Profile 6", "pw-g": "Profile 7", "pw-h": "Profile 8", "pw-i": "Profile 9", "pw-j": "Profile 10", "pw-k": "Profile 11", "pw-l": "Profile 12", "pw-m": "Profile 13", "pw-n": "Profile 14" }));
   daemon = await startDaemon({
     port: 0,
     extensionDir: path.join(import.meta.dirname, "..", "extension"),
@@ -336,6 +343,50 @@ describe("several profiles in one Chrome", () => {
   // 12-01: a profile's window closed mid-crawl, the crawler's reconnect reopened it by launch, and the next quiet clear
   // was refused ("no background tab in this profile right now"), so the crawl fell back to a plain tab that raised
   // Chrome again. A launch now opens a hidden spare beside the chat's tab, and the quiet tab takes it.
+  // 12-09: a crawler on manga sites held 9 ad popups for hours, each a separate window in the user's browser.
+  it("keeps at most two popups per chat, closing the oldest", async () => {
+    const [cdpPort] = fs.readFileSync(path.join(udd, "DevToolsActivePort"), "utf8").split("\n");
+    const popups = async () =>
+      ((await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()) as Array<{ url: string }>).filter((t) => t.url.includes("/popup-ad")).map((t) => t.url);
+    const port = (challenge.address() as { port: number }).port;
+    const browser = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-l?client=POPUPS`);
+    try {
+      const page = await browser.contexts()[0].newPage();
+      await page.goto(`http://127.0.0.1:${port}/popper`);
+      for (let i = 0; i < 4; i++) {
+        await page.click("#b");
+        await expect.poll(async () => (await popups()).some((u) => u.endsWith(`?${i + 1}`)), { timeout: 10_000 }).toBe(true);
+      }
+      await expect.poll(async () => (await popups()).sort(), { timeout: 10_000, message: "the two newest popups stay" }).toEqual([`http://127.0.0.1:${port}/popup-ad?3`, `http://127.0.0.1:${port}/popup-ad?4`]);
+    } finally {
+      await browser.close();
+    }
+  }, 90_000);
+  // 12-09: a launch whose navigation failed left its tabs open, as windows titled cbb-<uuid> in the user's browser.
+  it("closes the tabs of a launch whose navigation fails", async () => {
+    const [cdpPort] = fs.readFileSync(path.join(udd, "DevToolsActivePort"), "utf8").split("\n");
+    // Every page by id, not only cbb-<uuid> ones: the failed navigation can still land, so a leftover may show about:blank.
+    const pages = async () => ((await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()) as Array<{ id: string; type: string; url: string }>).filter((t) => t.type === "page");
+    const cdp = (name: string, client: string) => chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/${name}?client=${client}`);
+    const mine = await cdp("pw-m", "LAUNCH_FAIL");
+    const other = await cdp("pw-n", "LAUNCH_OTHER"); // fresh, so its launch makes it the last-used profile
+    try {
+      await (await mine.contexts()[0].newPage()).goto("data:text/html,<title>first</title>"); // pw-m's window exists
+      // Another profile becomes the last-used one, so a new pw-m tab needs a launch.
+      await (await other.contexts()[0].newPage()).goto("data:text/html,<title>other</title>");
+      const before = new Set((await pages()).map((t) => t.id));
+      process.env.CBB_NAVIGATE_MS = "1";
+      const made = await mine.contexts()[0].newPage().then(() => true, () => false);
+      expect(made, "the new tab needed a launch, and its navigation timed out").toBe(false);
+      delete process.env.CBB_NAVIGATE_MS;
+      await new Promise((r) => setTimeout(r, 3_000));
+      expect((await pages()).filter((t) => !before.has(t.id)).map((t) => t.url), "the launch's tabs were closed").toEqual([]);
+    } finally {
+      delete process.env.CBB_NAVIGATE_MS;
+      await mine.close();
+      await other.close();
+    }
+  }, 90_000);
   // 12-08: a day of slow portals left 22 spinning cbb-warm tabs, hidden from every chat: a spare whose
   // navigation missed its deadline left the pool but stayed open. Counted in Chrome itself, as the user sees them.
   it("closes a spare tab whose navigation times out instead of leaving it open and hidden", async () => {

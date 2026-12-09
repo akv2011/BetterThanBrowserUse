@@ -31,7 +31,10 @@ export const LAUNCH_MARKER = "data:text/html,<title>cbb-";
 // raises Chrome over the user's app (12-01: a chat opening and closing tabs in another profile raised it 3 times in 2 minutes).
 const warmMs = () => Number(process.env.CBB_WARM_MS ?? 60 * 60_000);
 const navigateMs = () => Number(process.env.CBB_NAVIGATE_MS ?? 10_000);
-const WARM_URL = `${LAUNCH_MARKER}warm</title>`;
+// Popups a chat may hold at once; beyond it the oldest closes. A sign-in popup fits; a crawler's ad popups piled up as
+// windows in the user's Chrome, 9 on one crawl (12-09).
+const maxPopups = () => Number(process.env.CBB_MAX_POPUPS ?? 2);
+export const WARM_URL = `${LAUNCH_MARKER}warm</title>`;
 
 /** Attach one profile to the bridge, driven by the shared pipe and scoped to `contextId`. */
 export function drivePipeProfile(opts: {
@@ -60,6 +63,7 @@ export function drivePipeProfile(opts: {
   const byTab = new Map<number, string>(); // tabId -> targetId
   const group = new Map<number, number>(); // tabId -> logical groupId
   const createdAt = new Map<number, number>(); // tabId -> ms, to spare a just-created tab from pruning
+  const popupAt = new Map<number, number>(); // tabId -> ms it joined its opener's chat
   const targetId = (tabId: number) => byTab.get(tabId);
   const tabIdOf = (tid: string) => [...byTab].find(([, t]) => t === tid)?.[0];
 
@@ -93,7 +97,11 @@ export function drivePipeProfile(opts: {
       if (noLaunch || !opts.openTab || !String(err).includes("Failed to find browser context")) throw err;
       createPath += " refused, then launch";
       const opened = await opts.openTab();
-      if (!opened || !(await navigate(opened.targetId, url))) throw err;
+      if (!opened || !(await navigate(opened.targetId, url))) {
+        // Left open, the launch's tabs sat as windows titled cbb-<uuid> in the user's Chrome (12-09).
+        if (opened) for (const tid of [opened.targetId, opened.spareId]) if (tid) closeQuietly(tid);
+        throw err;
+      }
       if (opened.contextId !== contextId) log.info(`${email}: context was gone; rebound to a fresh one`);
       contextId = opened.contextId;
       if (opened.spareId) keepWarm(opened.spareId);
@@ -135,7 +143,12 @@ export function drivePipeProfile(opts: {
     }, warmMs()).unref();
   }
 
-  const closeQuietly = (tid: string) => void pipe.send("Target.closeTarget", { targetId: tid }).catch(() => {});
+  // Chrome answers Target.closeTarget and still keeps a tab whose navigation is committing at that moment: a failed
+  // launch's tab outlived its close 1 run in 5 (12-09). So look again, and close again.
+  const closeQuietly = (tid: string, tries = 3): void => {
+    void pipe.send("Target.closeTarget", { targetId: tid }).catch(() => {});
+    if (tries > 1) setTimeout(() => void pipe.pageTargets().then((all) => all.some((t) => t.targetId === tid) && closeQuietly(tid, tries - 1)).catch(() => {}), 1_000).unref();
+  };
 
   /** Point a tab the daemon opened at the chat's URL. False if the tab is gone or did not start loading in time. */
   async function navigate(tid: string, url: string): Promise<boolean> {
@@ -172,6 +185,7 @@ export function drivePipeProfile(opts: {
       byTab.delete(tabId);
       group.delete(tabId);
       createdAt.delete(tabId);
+      popupAt.delete(tabId);
     }
     const listed = new Set(pages.map((p) => p.targetId));
     const out = pages.map((p) => {
@@ -184,7 +198,16 @@ export function drivePipeProfile(opts: {
         // Without this a popup (an ad script's, or a results page opened in a new tab) sat in no group,
         // where the chat that opened it could not see, attach or close it.
         const openerGroup = openerTabId === undefined ? undefined : group.get(openerTabId);
-        if (openerGroup !== undefined) group.set(tabId, openerGroup);
+        if (openerGroup !== undefined) {
+          group.set(tabId, openerGroup);
+          popupAt.set(tabId, Date.now());
+          const held = [...popupAt].filter(([t]) => group.get(t) === openerGroup).sort((a, b) => a[1] - b[1]);
+          for (const [t] of held.slice(0, Math.max(0, held.length - maxPopups()))) {
+            popupAt.delete(t);
+            const tid = byTab.get(t);
+            if (tid) closeQuietly(tid);
+          }
+        }
       }
       return { tabId, url: p.url, title: p.title, active: false, groupId: group.get(tabId) ?? -1, targetId: p.targetId, ...(openerTabId === undefined ? {} : { openerTabId }) };
     });
