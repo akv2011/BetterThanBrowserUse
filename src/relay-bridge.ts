@@ -65,6 +65,10 @@ const wipesLogins = (method: string, params: Record<string, unknown> = {}): stri
 
 /** Where Bridge.clearChallenge parks its tab between clears: a page a restarted daemon can recognize and reuse. */
 const QUIET_PARK_URL = "data:text/plain,cbb-quiet";
+/** Runs first in every agent tab: no page handler sees beforeunload, so no "Leave site?" prompt (see ensureTabAttached). */
+const NO_LEAVE_PROMPT = `addEventListener("beforeunload", (e) => e.stopImmediatePropagation(), true)`;
+/** Input modifier that opens a clicked link in a background tab: Cmd on macOS, Ctrl elsewhere. */
+const BACKGROUND_CLICK = process.platform === "darwin" ? 4 : 2;
 
 const EXTENSION_COMMAND_TIMEOUT_MS = 15_000;
 /** Message traffic keeps the MV3 service worker alive; Chrome idles it after 30 s of silence. */
@@ -264,6 +268,7 @@ export class ExtensionRelayBridge {
   private extensionWaiters: Array<() => void> = [];
   private nextSeq = 1;
   private nextSessionOrdinal = 1;
+  private blankLinkPress = new Set<number>(); // tabs whose agent pressed the mouse on a target=_blank link
   private nextColor = 0;
   private pingTimer: NodeJS.Timeout | null = null;
   private readonly opts: BridgeOptions;
@@ -331,7 +336,28 @@ export class ExtensionRelayBridge {
     if (this.extension) void this.callExtension({ type: "detach", tabId }).catch(() => {});
   }
 
-  private execCdp(tabId: number, sessionId: string | undefined, method: string, params?: unknown): Promise<unknown> {
+  private async execCdp(tabId: number, sessionId: string | undefined, method: string, params?: unknown): Promise<unknown> {
+    // Chrome opens a target=_blank link a click follows in a new tab in front: it switched the user's window to the
+    // agent's tab and raised the browser over the app they typed in (12-14). With the platform's open-in-background
+    // modifier on the press and release, the same click opens the tab behind.
+    const mouse = method === "Input.dispatchMouseEvent" && !sessionId ? (params as { type?: string; x?: number; y?: number; button?: string; modifiers?: number }) : undefined;
+    if (mouse?.button === "left" && !mouse.modifiers && (mouse.type === "mousePressed" || mouse.type === "mouseReleased")) {
+      if (mouse.type === "mousePressed") {
+        const hit = (await this.sendCdp(tabId, undefined, "Runtime.evaluate", { expression: `document.elementFromPoint(${Number(mouse.x)}, ${Number(mouse.y)})?.closest("a[href]")?.target.toLowerCase() === "_blank"`, returnByValue: true }).catch(() => null)) as { result?: { value?: unknown } } | null;
+        if (hit?.result?.value === true) {
+          this.blankLinkPress.add(tabId);
+          await this.callExtension({ type: "expectTab", tabId }).catch(() => {}); // its tab has no opener to group it by
+        } else this.blankLinkPress.delete(tabId);
+      }
+      if (this.blankLinkPress.has(tabId)) {
+        if (mouse.type === "mouseReleased") this.blankLinkPress.delete(tabId);
+        return this.sendCdp(tabId, undefined, method, { ...mouse, modifiers: BACKGROUND_CLICK });
+      }
+    }
+    return this.sendCdp(tabId, sessionId, method, params);
+  }
+
+  private sendCdp(tabId: number, sessionId: string | undefined, method: string, params?: unknown): Promise<unknown> {
     if (this.cdpBackend) return this.cdpBackend.cdp(tabId, sessionId, method, params);
     return this.callExtension({ type: "cdp", tabId, ...(sessionId ? { sessionId } : {}), method, params });
   }
@@ -622,6 +648,11 @@ export class ExtensionRelayBridge {
       // page, but not with noDefaults, which playwright-mcp uses. One call makes the tab behave as if in
       // front without moving the user's window (11-27: 4 of 4 fresh challenges cleared after it).
       await this.execCdp(tabId, undefined, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
+      // A page's "Leave site?" prompt (beforeunload) brings its tab to the front and raises the browser over the
+      // user's app, even when the agent accepts it at once (12-14: an agent's goto off a Slate portal in Brave).
+      // Stopping the event before the page's handlers lets the agent leave quietly. The user's own tabs are never
+      // attached, so they keep their prompt.
+      await this.execCdp(tabId, undefined, "Page.addScriptToEvaluateOnNewDocument", { source: NO_LEAVE_PROMPT, runImmediately: true }).catch(() => {});
       return attached;
     })();
     tab.attaching = attaching;
@@ -815,18 +846,23 @@ export class ExtensionRelayBridge {
         }
       }
     }
-    const frame = JSON.stringify({ sessionId, method, params });
-    for (const client of this.clients) {
-      if (client.announcedSessions.has(sessionId)) client.socket.send(frame);
-    }
-    if (!childSessionId) {
-      // Page-scoped sessions multiplex the same root; mirror root events onto them.
-      for (const [auxiliarySessionId, auxiliary] of this.auxiliaryTabSessions) {
-        if (auxiliary.tabId === tabId) {
-          auxiliary.client.socket.send(JSON.stringify({ sessionId: auxiliarySessionId, method, params }));
+    // Sent after the replies Chrome sent before this event: a reply reaches its client through promise callbacks, an
+    // event came straight through, so a page's replayed load event overtook the Page.getFrameTree reply Playwright
+    // waits on before it listens, and page.waitForLoadState() hung on a tab attached after it loaded (12-14).
+    setImmediate(() => {
+      const frame = JSON.stringify({ sessionId, method, params });
+      for (const client of this.clients) {
+        if (client.announcedSessions.has(sessionId)) client.socket.send(frame);
+      }
+      if (!childSessionId) {
+        // Page-scoped sessions multiplex the same root; mirror root events onto them.
+        for (const [auxiliarySessionId, auxiliary] of this.auxiliaryTabSessions) {
+          if (auxiliary.tabId === tabId) {
+            auxiliary.client.socket.send(JSON.stringify({ sessionId: auxiliarySessionId, method, params }));
+          }
         }
       }
-    }
+    });
   }
 
   // ---------------------------------------------------------------------

@@ -104,6 +104,7 @@ export type RelayCommandBody =
   | { type: "groupTab"; tabId: number; groupId?: number; title: string; color: GroupColor }
   /** Move a tab out of its group. Result: {}. */
   | { type: "ungroupTab"; tabId: number }
+  | { type: "expectTab"; tabId: number } // full-CDP only: the next opener-less new tab joins this tab's chat
   /** Close every tab in a group (an ended chat's tabs). Result: {}. */
   | { type: "closeGroup"; groupId: number }
   /** Close one tab. Result: {}. */

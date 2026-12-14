@@ -64,6 +64,10 @@ export function drivePipeProfile(opts: {
   const group = new Map<number, number>(); // tabId -> logical groupId
   const createdAt = new Map<number, number>(); // tabId -> ms, to spare a just-created tab from pruning
   const popupAt = new Map<number, number>(); // tabId -> ms it joined its opener's chat
+  // A target=_blank link opens its tab without an opener (noopener), so Chrome reports no openerId and the tab sat
+  // in no chat (12-14). The bridge says when an agent presses on such a link; the next new tab joins that chat.
+  let expected: { opener: number; until: number } | undefined;
+  const clickedFrom = new Map<number, number>(); // tabId -> the agent tab whose link opened it
   const targetId = (tabId: number) => byTab.get(tabId);
   const tabIdOf = (tid: string) => [...byTab].find(([, t]) => t === tid)?.[0];
 
@@ -186,11 +190,12 @@ export function drivePipeProfile(opts: {
       group.delete(tabId);
       createdAt.delete(tabId);
       popupAt.delete(tabId);
+      clickedFrom.delete(tabId);
     }
     const listed = new Set(pages.map((p) => p.targetId));
     const out = pages.map((p) => {
-      const openerTabId = p.openerId ? tabIdOf(p.openerId) : undefined;
       let tabId = tabIdOf(p.targetId);
+      let openerTabId = p.openerId ? tabIdOf(p.openerId) : tabId === undefined ? undefined : clickedFrom.get(tabId);
       if (tabId === undefined) {
         tabId = nextTab++;
         byTab.set(tabId, p.targetId);
@@ -198,7 +203,15 @@ export function drivePipeProfile(opts: {
         // Without this a popup (an ad script's, or a results page opened in a new tab) sat in no group,
         // where the chat that opened it could not see, attach or close it.
         const openerGroup = openerTabId === undefined ? undefined : group.get(openerTabId);
-        if (openerGroup !== undefined) {
+        const claimed = openerGroup === undefined && expected && Date.now() < expected.until ? expected.opener : undefined;
+        if (claimed !== undefined && group.has(claimed)) {
+          // The agent's own click: its tab, not a popup the cap may close. Reported with the clicked tab as its
+          // opener, as Chrome does for a link without noopener, so Playwright follows it as that page's popup.
+          group.set(tabId, group.get(claimed) as number);
+          clickedFrom.set(tabId, claimed);
+          openerTabId = claimed;
+          expected = undefined;
+        } else if (openerGroup !== undefined) {
           group.set(tabId, openerGroup);
           popupAt.set(tabId, Date.now());
           const held = [...popupAt].filter(([t]) => group.get(t) === openerGroup).sort((a, b) => a[1] - b[1]);
@@ -267,6 +280,11 @@ export function drivePipeProfile(opts: {
           const tid = byTab.get(tabId) as string;
           reply(seq, { groupId: gid, tab: { tabId, url: "", title: "", active: false, groupId: gid, targetId: tid } });
           pushTabs();
+          return;
+        }
+        case "expectTab": {
+          expected = { opener: msg.tabId as number, until: Date.now() + 5_000 };
+          reply(seq, {});
           return;
         }
         case "ungroupTab":

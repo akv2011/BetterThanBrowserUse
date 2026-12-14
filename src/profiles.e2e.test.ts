@@ -58,6 +58,13 @@ const challenge = http.createServer((req, res) => {
       let n = 0; document.getElementById("b").onclick = () => window.open("/popup-ad?" + ++n, "_blank", "popup");
     </script>`);
   }
+  if (req.url?.startsWith("/guarded")) {
+    // An application portal's form: it guards unsaved input with a "Leave site?" prompt, and a link opens a new tab.
+    return void res.writeHead(200, { "Content-Type": "text/html" }).end(`<title>guarded</title><input id="i"> <a id="blank" href="/opened" target="_blank">preview</a><script>
+      onbeforeunload = (e) => { e.preventDefault(); return "unsaved"; };
+    </script>`);
+  }
+  if (req.url?.startsWith("/opened")) return void res.writeHead(200, { "Content-Type": "text/html" }).end("<title>opened</title>");
   if (req.url?.startsWith("/popup-ad")) return void res.writeHead(200, { "Content-Type": "text/html" }).end("<title>popup-ad</title>");
   if (req.url?.startsWith("/interactive")) {
     // "Verify you are human": the box sits in an iframe inside a closed shadow root, and nothing passes until it is clicked.
@@ -145,7 +152,7 @@ beforeAll(async () => {
   await new Promise<void>((r) => challenge.listen(0, "127.0.0.1", r));
   home = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-prof-home-"));
   udd = fs.mkdtempSync(path.join(os.tmpdir(), "cbb-prof-udd-"));
-  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify({ "pw-a": "Default", "pw-b": "Profile 2", "pw-c": "Profile 3", "pw-d": "Profile 4", "pw-e": "Profile 5", "pw-f": "Profile 6", "pw-g": "Profile 7", "pw-h": "Profile 8", "pw-i": "Profile 9", "pw-j": "Profile 10", "pw-k": "Profile 11", "pw-l": "Profile 12", "pw-m": "Profile 13", "pw-n": "Profile 14" }));
+  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify({ "pw-a": "Default", "pw-b": "Profile 2", "pw-c": "Profile 3", "pw-d": "Profile 4", "pw-e": "Profile 5", "pw-f": "Profile 6", "pw-g": "Profile 7", "pw-h": "Profile 8", "pw-i": "Profile 9", "pw-j": "Profile 10", "pw-k": "Profile 11", "pw-l": "Profile 12", "pw-m": "Profile 13", "pw-n": "Profile 14", "pw-o": "Profile 15" }));
   daemon = await startDaemon({
     port: 0,
     extensionDir: path.join(import.meta.dirname, "..", "extension"),
@@ -362,6 +369,39 @@ describe("several profiles in one Chrome", () => {
       await browser.close();
     }
   }, 90_000);
+  // 12-14: The user lost their tab while typing in Brave. A target=_blank link an agent clicked opened in front, and an
+  // agent's goto off a portal page with unsaved input raised its "Leave site?" prompt in front (accepting it was too late).
+  it("keeps the user's tab in front when an agent's click opens a new tab or its goto leaves a guarded page", async () => {
+    const port = (challenge.address() as { port: number }).port;
+    const user = await rawClient(`ws://127.0.0.1:${daemon.port}/cdp/pw-o?client=USER_TAB_O`);
+    const agent = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-o?client=AGENT_O`);
+    try {
+      const userSession = await user.open("data:text/html,<title>user</title>");
+      await user.send("Emulation.setFocusEmulationEnabled", { enabled: false }, userSession); // see the test above
+      const visible = () => user.evaluate(userSession, "document.visibilityState");
+      expect(await visible()).toBe("visible");
+      const page = await agent.contexts()[0].newPage();
+      const dialogs: string[] = [];
+      page.on("dialog", (d) => {
+        dialogs.push(d.type());
+        void d.accept();
+      });
+      await page.goto(`http://127.0.0.1:${port}/guarded`);
+      await page.click("#i");
+      await page.keyboard.type("unsaved"); // a real key press: the page may now ask before it is left
+      const [opened] = await Promise.all([agent.contexts()[0].waitForEvent("page"), page.click("#blank")]);
+      await opened.waitForLoadState();
+      expect(await opened.title()).toBe("opened");
+      expect(await visible(), "the link opened its tab behind the user's").toBe("visible");
+      await page.goto("data:text/html,<title>next</title>");
+      expect(await page.title()).toBe("next");
+      expect(dialogs, "no Leave site? prompt").toEqual([]);
+      expect(await visible(), "the goto left the page without bringing it in front").toBe("visible");
+    } finally {
+      await agent.close();
+      user.close();
+    }
+  }, 60_000);
   // 12-09: a launch whose navigation failed left its tabs open, as windows titled cbb-<uuid> in the user's browser.
   it("closes the tabs of a launch whose navigation fails", async () => {
     const [cdpPort] = fs.readFileSync(path.join(udd, "DevToolsActivePort"), "utf8").split("\n");
