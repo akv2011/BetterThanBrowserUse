@@ -109,6 +109,8 @@ type TabState = {
   /** Set while chrome.debugger is attached: real CDP targetId + synthetic root sessionId. */
   attached?: { targetId: string; sessionId: string };
   attaching?: Promise<{ targetId: string; sessionId: string }>;
+  /** Last URL seen from a main-frame CDP navigation event (not overwritten by stale tabs pushes). */
+  lastUrl?: string;
   /** Last automatic verification-box / captcha-stop outcome on this tab. */
   lastGate?: GateState;
 };
@@ -937,6 +939,20 @@ export class ExtensionRelayBridge {
 
   private forwardExtensionEvent(tabId: number, childSessionId: string | undefined, method: string, params: unknown): void {
     if (method === "Network.requestWillBeSent" || method === "Network.responseReceived") this.recordHar(tabId, method, params);
+    if (!childSessionId && method === "Page.frameNavigated") {
+      const frame = (params as { frame?: { parentId?: string; url?: string } } | null)?.frame;
+      if (frame && !frame.parentId && typeof frame.url === "string") {
+        const t = this.tabs.get(tabId);
+        if (t) t.lastUrl = frame.url;
+      }
+    }
+    if (!childSessionId && method === "Page.navigatedWithinDocument") {
+      const url = (params as { url?: string } | null)?.url;
+      if (typeof url === "string") {
+        const t = this.tabs.get(tabId);
+        if (t) t.lastUrl = url;
+      }
+    }
     if (!childSessionId && (method === "Page.loadEventFired" || (method === "Page.frameNavigated" && !(params as { frame?: { parentId?: string } } | null)?.frame?.parentId))) {
       this.scheduleAutoBox(tabId);
     }
@@ -1045,6 +1061,17 @@ export class ExtensionRelayBridge {
 
   private scheduleGroupClose(owner: Owner): void {
     if (owner.client || owner.closeTimer) return;
+    // An about:blank tab holds no state; close it immediately on disconnect to free its renderer and keep
+    // blank tabs out of the user's window instead of holding them for the 10-minute reconnect window.
+    if (owner.groupId !== null && this.extension) {
+      for (const [tabId, tab] of this.tabs) {
+        if (tab.info.groupId !== owner.groupId) continue;
+        const url = tab.lastUrl ?? tab.info.url;
+        if (!url || url === "about:blank") {
+          void this.callExtension({ type: "closeTab", tabId }).catch(() => {});
+        }
+      }
+    }
     owner.closeTimer = setTimeout(() => {
       owner.closeTimer = null;
       if (owner.client) return;

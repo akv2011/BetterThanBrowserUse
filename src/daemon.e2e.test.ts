@@ -442,10 +442,13 @@ describe("daemon end to end with real Playwright", () => {
     expect(b.contexts()[0].pages().map((p) => p.url())).toEqual([`${stack.siteUrl}?b`]);
   }, 60_000);
 
-  it("gives a reconnecting chat its open tab back", async () => {
+  it("gives a reconnecting chat its open tab back, but closes idle about:blank tabs right away", async () => {
     const first = await connect("E2E_R");
     await (await first.contexts()[0].newPage()).goto(`${stack.siteUrl}?r`);
+    await first.contexts()[0].newPage(); // stays at about:blank
+    expect(first.contexts()[0].pages()).toHaveLength(2);
     await first.close();
+    await new Promise((r) => setTimeout(r, 400));
     const again = await connect("E2E_R");
     expect(again.contexts()[0].pages().map((p) => p.url())).toEqual([`${stack.siteUrl}?r`]);
   }, 60_000);
