@@ -70,6 +70,13 @@ daemon per machine that holds a single extension socket per profile and serves C
   real page (90 s by default) and closes it; it never brings Chrome in front. If Cloudflare shows its "Verify you
   are human" box, it clicks the box like a person, in that background tab. The tab is kept, parked on a blank page,
   and reused, so it works while the user is in another profile. Then reload your own tab.
+- **Automatic verification-box clicker (stop on captcha):** on by default for every agent tab on the bridge
+  (user tabs are never attached or touched). After a page loads, if a verification checkbox appears
+  (Cloudflare Turnstile, reCAPTCHA anchor, hCaptcha checkbox), the bridge clicks it with human pacing. If a
+  real captcha appears (reCAPTCHA/hCaptcha puzzle, Arkose, DataDome, GeeTest, AWS WAF, Google `/sorry/`,
+  image/text captcha), the bridge stops immediately and never attempts to solve it. Read the last outcome
+  with `Bridge.gateStatus`, turn it off per chat with `Bridge.setAutoBox { enabled: false }` (or globally
+  with `CBB_AUTO_BOX=0`), or run it standalone with `cbb-box <profile> <url> [--keep] [--notify]`.
 - Input looks human by default (a curved pointer path, held presses and keys). `Bridge.setHumanInput
   { enabled: false }` turns it off for your chat when speed matters more, about 0.5 s back per click.
 

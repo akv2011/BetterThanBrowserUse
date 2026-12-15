@@ -22,6 +22,7 @@ import {
   type RelayToExtensionMessage,
 } from "./relay-protocol.ts";
 import { beforeInput, forgetTab } from "./human-input.ts";
+import { boxClickPoint, CHALLENGE_TITLE, detectGate } from "./box-gate.ts";
 
 const log = createLogger("bridge");
 
@@ -101,11 +102,15 @@ type PendingExtensionCommand = {
   timer: NodeJS.Timeout;
 };
 
+type GateState = { status: "ok" | "captcha" | "stopped"; kind?: string; url: string; clicks: number; ts: number };
+
 type TabState = {
   info: RelayTabInfo;
   /** Set while chrome.debugger is attached: real CDP targetId + synthetic root sessionId. */
   attached?: { targetId: string; sessionId: string };
   attaching?: Promise<{ targetId: string; sessionId: string }>;
+  /** Last automatic verification-box / captcha-stop outcome on this tab. */
+  lastGate?: GateState;
 };
 
 /**
@@ -124,6 +129,8 @@ type Owner = {
   fastLoad: string[] | null;
   /** Human-like pointer, key and scroll pacing on this chat's input (Bridge.setHumanInput); on by default. */
   humanInput: boolean;
+  /** Automatically click verification checkboxes (Turnstile/reCAPTCHA/hCaptcha) and stop on real captchas (Bridge.setAutoBox); on by default. */
+  autoBox: boolean;
   /** Last lean snapshot this chat took, for Bridge.snapshot{diff}. */
   lastSnapshot: LeanNode[] | null;
   /** Recent network requests on this chat's tabs (Bridge.har), newest last, capped. */
@@ -269,6 +276,7 @@ export class ExtensionRelayBridge {
   private nextSeq = 1;
   private nextSessionOrdinal = 1;
   private blankLinkPress = new Set<number>(); // tabs whose agent pressed the mouse on a target=_blank link
+  private autoBoxGen = new Map<number, number>(); // tabId -> generation counter so a new navigation cancels the old watcher
   private nextColor = 0;
   private pingTimer: NodeJS.Timeout | null = null;
   private readonly opts: BridgeOptions;
@@ -583,6 +591,7 @@ export class ExtensionRelayBridge {
   /** A tab left every Claude group (closed, or dragged out): its client loses it. */
   private dropTab(tabId: number): void {
     forgetTab(tabId);
+    this.autoBoxGen.delete(tabId);
     const tab = this.tabs.get(tabId);
     if (!tab) return;
     this.tabs.delete(tabId);
@@ -830,8 +839,107 @@ export class ExtensionRelayBridge {
     }
   }
 
+  /**
+   * Automatically watch an agent-owned tab after navigation:
+   * - If a verification checkbox appears (Turnstile / reCAPTCHA / hCaptcha), click it with human pacing.
+   * - If a real captcha appears (image grid, puzzle, text, /sorry/), STOP immediately and never solve it.
+   * User tabs are never attached, so they are never touched.
+   */
+  private scheduleAutoBox(tabId: number): void {
+    if (tabId === this.quiet.tabId) return;
+    const tab = this.tabs.get(tabId);
+    if (!tab?.attached) return;
+    const owner = this.ownerOfGroup(tab.info.groupId);
+    if (!owner?.autoBox) return;
+
+    const gen = (this.autoBoxGen.get(tabId) ?? 0) + 1;
+    this.autoBoxGen.set(tabId, gen);
+    const alive = () => this.autoBoxGen.get(tabId) === gen && !!this.tabs.get(tabId)?.attached && !!this.ownerOfGroup(this.tabs.get(tabId)!.info.groupId)?.autoBox;
+    const exec = (method: string, params?: unknown) => this.execCdp(tabId, undefined, method, params);
+
+    void (async () => {
+      const initialDelayMs = Number(process.env.CBB_AUTO_BOX_DELAY_MS ?? 1_500);
+      const cooldownMs = Number(process.env.CBB_AUTO_BOX_COOLDOWN_MS ?? 4_000);
+      const maxWindowMs = 25_000;
+      const maxInterstitialClicks = 3;
+
+      await new Promise((r) => setTimeout(r, initialDelayMs));
+      if (!alive()) return;
+
+      const firstInfo = ((await exec("Target.getTargetInfo").catch(() => null)) as { targetInfo?: { url?: string; title?: string } } | null)?.targetInfo;
+      if (!firstInfo?.url || !/^https?:\/\//.test(firstInfo.url)) return;
+
+      await exec("DOM.enable").catch(() => {});
+      await exec("CSS.enable").catch(() => {});
+
+      const started = Date.now();
+      let clicks = 0;
+      let nextClickAt = 0;
+      let postEmbeddedWatchUntil = 0;
+
+      while (alive() && Date.now() - started < maxWindowMs) {
+        const info = ((await exec("Target.getTargetInfo").catch(() => null)) as { targetInfo?: { url?: string; title?: string } } | null)?.targetInfo;
+        const url = info?.url ?? "";
+        const title = info?.title ?? "";
+        if (!/^https?:\/\//.test(url)) return;
+
+        const state = await detectGate(exec, url);
+        const curTab = this.tabs.get(tabId);
+        if (!curTab || !alive()) return;
+
+        if (state.state === "captcha") {
+          curTab.lastGate = { status: "captcha", kind: state.kind, url, clicks, ts: Date.now() };
+          log.warn(`auto-box: tab ${tabId} stopped on captcha (${state.kind}) at ${url}; will not solve`);
+          return;
+        }
+
+        const isInterstitial = CHALLENGE_TITLE.test(title.trim());
+
+        if (state.state === "box") {
+          // On a normal (non-interstitial) page, click an embedded checkbox at most once, then watch briefly
+          // for a captcha popup (to record & stop) without re-clicking the checkbox.
+          if (!isInterstitial && clicks >= 1) {
+            if (!postEmbeddedWatchUntil) postEmbeddedWatchUntil = Date.now() + 2_500;
+            if (Date.now() >= postEmbeddedWatchUntil) {
+              curTab.lastGate = { status: "ok", kind: state.kind, url, clicks, ts: Date.now() };
+              log.info(`auto-box: tab ${tabId} clicked embedded box (${state.kind})`);
+              return;
+            }
+          } else if (Date.now() >= nextClickAt) {
+            if (clicks >= maxInterstitialClicks) {
+              curTab.lastGate = { status: "stopped", kind: state.kind, url, clicks, ts: Date.now() };
+              log.warn(`auto-box: tab ${tabId} box (${state.kind}) still present after ${clicks} clicks; stopping`);
+              return;
+            }
+            const { x, y } = boxClickPoint(state.box);
+            const curOwner = this.ownerOfGroup(curTab.info.groupId);
+            for (const type of ["mouseMoved", "mousePressed", "mouseReleased"] as const) {
+              const params = { type, x, y, ...(type === "mouseMoved" ? {} : { button: "left", clickCount: 1 }) };
+              if (curOwner?.humanInput) await beforeInput(tabId, "Input.dispatchMouseEvent", params, true, (m, p) => this.execCdp(tabId, undefined, m, p));
+              await exec("Input.dispatchMouseEvent", params);
+            }
+            clicks++;
+            curTab.lastGate = { status: "ok", kind: state.kind, url, clicks, ts: Date.now() };
+            nextClickAt = Date.now() + cooldownMs;
+          }
+        } else if (!isInterstitial) {
+          if (clicks > 0) {
+            curTab.lastGate = { status: "ok", url, clicks, ts: Date.now() };
+            log.info(`auto-box: tab ${tabId} cleared box in ${clicks} click(s)`);
+          }
+          return;
+        }
+
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    })().catch(() => {});
+  }
+
   private forwardExtensionEvent(tabId: number, childSessionId: string | undefined, method: string, params: unknown): void {
     if (method === "Network.requestWillBeSent" || method === "Network.responseReceived") this.recordHar(tabId, method, params);
+    if (!childSessionId && (method === "Page.loadEventFired" || (method === "Page.frameNavigated" && !(params as { frame?: { parentId?: string } } | null)?.frame?.parentId))) {
+      this.scheduleAutoBox(tabId);
+    }
     const rootSessionId = this.tabs.get(tabId)?.attached?.sessionId;
     if (!rootSessionId) return;
     const sessionId = childSessionId ?? rootSessionId;
@@ -880,7 +988,7 @@ export class ExtensionRelayBridge {
     const key = opts.key?.trim() || `claude-${crypto.randomBytes(3).toString("hex")}`;
     let owner = this.owners.get(key);
     if (!owner) {
-      owner = { key, title: key, color: GROUP_COLORS[this.nextColor++ % GROUP_COLORS.length], groupId: null, client: null, closeTimer: null, fastLoad: null, humanInput: true, lastSnapshot: null, har: [], downloadDir: null, recording: null };
+      owner = { key, title: key, color: GROUP_COLORS[this.nextColor++ % GROUP_COLORS.length], groupId: null, client: null, closeTimer: null, fastLoad: null, humanInput: true, autoBox: process.env.CBB_AUTO_BOX !== "0", lastSnapshot: null, har: [], downloadDir: null, recording: null };
       this.owners.set(key, owner);
     }
     if (owner.closeTimer) {
@@ -1259,6 +1367,19 @@ export class ExtensionRelayBridge {
         // (a local dev server, an admin console): about 0.5 s back per click. Bot-scored sites want it on.
         owner.humanInput = request.params?.enabled !== false;
         this.respond(client, request, { humanInput: owner.humanInput });
+        return;
+      }
+      case "Bridge.setAutoBox": {
+        // { enabled: boolean }. Automatically click verification checkboxes (Turnstile/reCAPTCHA/hCaptcha) and
+        // stop immediately on real captchas without solving them. On by default for every chat.
+        owner.autoBox = request.params?.enabled !== false;
+        this.respond(client, request, { autoBox: owner.autoBox });
+        return;
+      }
+      case "Bridge.gateStatus": {
+        // Last automatic verification-box / captcha-stop outcome on this tab.
+        const tabId = await this.anyTabOf(client, sessionTab);
+        this.respond(client, request, this.tabs.get(tabId)?.lastGate ?? { status: "clear" });
         return;
       }
       case "Bridge.saveSecret": {

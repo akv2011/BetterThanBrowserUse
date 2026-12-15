@@ -1,0 +1,44 @@
+#!/usr/bin/env node
+// Open a URL through the browser bridge: click verification checkboxes if shown,
+// stop immediately on any real captcha (never solve captchas).
+//
+//   cbb-box pw-1530 https://example.com
+//   cbb-box pw-brave https://example.com --keep --notify
+//
+// Exit codes: 0 = ok, 2 = captcha (stopped), 3 = max-clicks reached, 1 = timeout/error.
+import { runBoxGate } from "../src/box-gate.ts";
+
+const argv = process.argv.slice(2);
+let profile = "";
+let url = "";
+let port = process.env.CBB_PORT ? Number(process.env.CBB_PORT) : undefined;
+let timeoutMs = 60_000;
+let maxClicks = 3;
+let keep = false;
+let notify = false;
+
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a === "--port") port = Number(argv[++i]);
+  else if (a === "--timeout") timeoutMs = Number(argv[++i]) * 1_000;
+  else if (a === "--max-clicks") maxClicks = Number(argv[++i]);
+  else if (a === "--keep") keep = true;
+  else if (a === "--notify") notify = true;
+  else if (a === "-h" || a === "--help") {
+    console.log("usage: cbb-box <profile> <url> [--port <p>] [--timeout <sec>] [--max-clicks <n>] [--keep] [--notify]");
+    process.exit(0);
+  } else if (!profile) profile = a;
+  else if (!url) url = a;
+}
+
+if (!profile || !/^https?:\/\//.test(url)) {
+  console.error("usage: cbb-box <profile> <http(s)://url> [--port <p>] [--timeout <sec>] [--max-clicks <n>] [--keep] [--notify]");
+  process.exit(1);
+}
+
+const result = await runBoxGate({ profile, url, port, timeoutMs, maxClicks, keep, notify });
+console.log(JSON.stringify(result, null, 2));
+if (result.status === "ok") process.exit(0);
+if (result.status === "captcha") process.exit(2);
+if (result.status === "stopped") process.exit(3);
+process.exit(1);
