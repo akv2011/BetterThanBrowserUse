@@ -22,7 +22,7 @@ import {
   type RelayToExtensionMessage,
 } from "./relay-protocol.ts";
 import { beforeInput, forgetTab } from "./human-input.ts";
-import { boxClickPoint, CHALLENGE_TITLE, detectGate } from "./box-gate.ts";
+import { CHALLENGE_TITLE, detectGate, scrollAndClickBox } from "./box-gate.ts";
 
 const log = createLogger("bridge");
 
@@ -113,6 +113,8 @@ type TabState = {
   lastUrl?: string;
   /** Last automatic verification-box / captcha-stop outcome on this tab. */
   lastGate?: GateState;
+  /** Embedded verification boxes already clicked on the current page (prevents double-clicking on SPA frame events). */
+  autoBoxClicked?: Set<string>;
 };
 
 /**
@@ -890,17 +892,21 @@ export class ExtensionRelayBridge {
         if (!curTab || !alive()) return;
 
         if (state.state === "captcha") {
-          curTab.lastGate = { status: "captcha", kind: state.kind, url, clicks, ts: Date.now() };
+          const totalClicks = clicks || (curTab.lastGate?.url === url ? curTab.lastGate.clicks : 0);
+          curTab.lastGate = { status: "captcha", kind: state.kind, url, clicks: totalClicks, ts: Date.now() };
           log.warn(`auto-box: tab ${tabId} stopped on captcha (${state.kind}) at ${url}; will not solve`);
           return;
         }
 
         const isInterstitial = CHALLENGE_TITLE.test(title.trim());
+        const boxKey = state.state === "box" ? `${url}|${state.kind}` : "";
 
         if (state.state === "box") {
+          const alreadyClickedEmbedded = !isInterstitial && (clicks >= 1 || curTab.autoBoxClicked?.has(boxKey));
           // On a normal (non-interstitial) page, click an embedded checkbox at most once, then watch briefly
           // for a captcha popup (to record & stop) without re-clicking the checkbox.
-          if (!isInterstitial && clicks >= 1) {
+          if (alreadyClickedEmbedded) {
+            if (clicks === 0) return;
             if (!postEmbeddedWatchUntil) postEmbeddedWatchUntil = Date.now() + 2_500;
             if (Date.now() >= postEmbeddedWatchUntil) {
               curTab.lastGate = { status: "ok", kind: state.kind, url, clicks, ts: Date.now() };
@@ -913,15 +919,20 @@ export class ExtensionRelayBridge {
               log.warn(`auto-box: tab ${tabId} box (${state.kind}) still present after ${clicks} clicks; stopping`);
               return;
             }
-            const { x, y } = boxClickPoint(state.box);
             const curOwner = this.ownerOfGroup(curTab.info.groupId);
-            for (const type of ["mouseMoved", "mousePressed", "mouseReleased"] as const) {
-              const params = { type, x, y, ...(type === "mouseMoved" ? {} : { button: "left", clickCount: 1 }) };
-              if (curOwner?.humanInput) await beforeInput(tabId, "Input.dispatchMouseEvent", params, true, (m, p) => this.execCdp(tabId, undefined, m, p));
-              await exec("Input.dispatchMouseEvent", params);
+            const clicked = await scrollAndClickBox(
+              exec,
+              state.nodeId,
+              state.box,
+              curOwner?.humanInput
+                ? (params) => beforeInput(tabId, "Input.dispatchMouseEvent", params, true, (m, p) => this.execCdp(tabId, undefined, m, p))
+                : undefined,
+            );
+            if (clicked) {
+              clicks++;
+              if (!isInterstitial) (curTab.autoBoxClicked ??= new Set()).add(boxKey);
+              curTab.lastGate = { status: "ok", kind: state.kind, url, clicks, ts: Date.now() };
             }
-            clicks++;
-            curTab.lastGate = { status: "ok", kind: state.kind, url, clicks, ts: Date.now() };
             nextClickAt = Date.now() + cooldownMs;
           }
         } else if (!isInterstitial) {
@@ -943,17 +954,30 @@ export class ExtensionRelayBridge {
       const frame = (params as { frame?: { parentId?: string; url?: string } } | null)?.frame;
       if (frame && !frame.parentId && typeof frame.url === "string") {
         const t = this.tabs.get(tabId);
-        if (t) t.lastUrl = frame.url;
+        if (t) {
+          t.lastUrl = frame.url;
+          t.autoBoxClicked?.clear();
+        }
       }
     }
     if (!childSessionId && method === "Page.navigatedWithinDocument") {
       const url = (params as { url?: string } | null)?.url;
       if (typeof url === "string") {
         const t = this.tabs.get(tabId);
-        if (t) t.lastUrl = url;
+        if (t) {
+          if (t.lastUrl !== url) t.autoBoxClicked?.clear();
+          t.lastUrl = url;
+        }
       }
     }
-    if (!childSessionId && (method === "Page.loadEventFired" || (method === "Page.frameNavigated" && !(params as { frame?: { parentId?: string } } | null)?.frame?.parentId))) {
+    // Run auto-box on main-frame load/navigation AND on dynamic iframe mounts (Page.frameAttached catches SPAs
+    // like BambooHR where clicking "Apply" mounts the reCAPTCHA iframe without a page navigation).
+    if (
+      !childSessionId &&
+      (method === "Page.loadEventFired" ||
+        method === "Page.frameAttached" ||
+        (method === "Page.frameNavigated" && !(params as { frame?: { parentId?: string } } | null)?.frame?.parentId))
+    ) {
       this.scheduleAutoBox(tabId);
     }
     const rootSessionId = this.tabs.get(tabId)?.attached?.sessionId;

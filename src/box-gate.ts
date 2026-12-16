@@ -1,6 +1,7 @@
 /**
  * Verification-box clicker with strict captcha stop:
- * - If a verification checkbox appears (Cloudflare Turnstile, reCAPTCHA anchor, hCaptcha checkbox), click it.
+ * - If a verification checkbox appears (Cloudflare Turnstile, reCAPTCHA anchor, hCaptcha checkbox),
+ *   scroll it into view and click it.
  * - If an actual captcha challenge appears (image grid, puzzle, audio, text, /sorry/), STOP immediately and
  *   never attempt to solve it.
  *
@@ -23,7 +24,7 @@ export type Rect = { x: number; y: number; w: number; h: number };
 
 export type GateDetection =
   | { state: "captcha"; kind: string }
-  | { state: "box"; kind: string; box: Rect }
+  | { state: "box"; kind: string; nodeId: number; box: Rect }
   | { state: "clear" };
 
 export type BoxGateStatus = "ok" | "captcha" | "stopped" | "timeout";
@@ -83,16 +84,44 @@ function attr(node: DomNode, name: string): string {
   return "";
 }
 
-function walk(node: DomNode | undefined, visit: (n: DomNode) => void): void {
+function walk(node: DomNode | undefined, ancestors: number[], visit: (n: DomNode, ancestors: number[]) => void): void {
   if (!node) return;
-  visit(node);
-  for (const child of node.children ?? []) walk(child, visit);
-  for (const sr of node.shadowRoots ?? []) walk(sr, visit);
-  if (node.contentDocument) walk(node.contentDocument, visit);
+  visit(node, ancestors);
+  const tag = (node.nodeName ?? "").toUpperCase();
+  const nextAncestors =
+    tag && !tag.startsWith("#") && tag !== "HTML" ? [...ancestors, node.nodeId] : ancestors;
+  for (const child of node.children ?? []) walk(child, nextAncestors, visit);
+  for (const sr of node.shadowRoots ?? []) walk(sr, nextAncestors, visit);
+  if (node.contentDocument) walk(node.contentDocument, nextAncestors, visit);
 }
 
-/** Return the node's on-screen content box if it is visible, else null. */
-async function visibleBox(exec: CdpExec, nodeId: number, minW: number, minH: number): Promise<Rect | null> {
+async function isNodeStyleVisible(exec: CdpExec, nodeId: number): Promise<boolean> {
+  const styles = (await exec("CSS.getComputedStyleForNode", { nodeId }).catch(() => null)) as {
+    computedStyle?: Array<{ name: string; value: string }>;
+  } | null;
+  // Fail closed: if CSS style cannot be read (detached node or CSS agent not ready), do not treat as visible.
+  if (!styles?.computedStyle?.length) return false;
+  let display = "";
+  let visibility = "";
+  let opacity = "1";
+  for (const s of styles.computedStyle) {
+    if (s.name === "display") display = s.value;
+    else if (s.name === "visibility") visibility = s.value;
+    else if (s.name === "opacity") opacity = s.value;
+  }
+  if (display === "none" || visibility === "hidden" || visibility === "collapse") return false;
+  if (Number(opacity) === 0) return false;
+  return true;
+}
+
+/** Return the node's layout box if both the node and its ancestors are visible, else null. */
+async function visibleBox(
+  exec: CdpExec,
+  nodeId: number,
+  ancestors: number[],
+  minW: number,
+  minH: number,
+): Promise<Rect | null> {
   const box = (await exec("DOM.getBoxModel", { nodeId }).catch(() => null)) as {
     model?: { content?: number[] };
   } | null;
@@ -103,14 +132,12 @@ async function visibleBox(exec: CdpExec, nodeId: number, minW: number, minH: num
   const w = q[4] - q[0];
   const h = q[5] - q[1];
   if (w < minW || h < minH || x + w <= 0 || y + h <= 0) return null;
-  const styles = (await exec("CSS.getComputedStyleForNode", { nodeId }).catch(() => null)) as {
-    computedStyle?: Array<{ name: string; value: string }>;
-  } | null;
-  if (styles?.computedStyle) {
-    const map = new Map(styles.computedStyle.map((s) => [s.name, s.value]));
-    if (map.get("display") === "none" || map.get("visibility") === "hidden" || map.get("opacity") === "0") {
-      return null;
-    }
+  if (!(await isNodeStyleVisible(exec, nodeId))) return null;
+  // Opacity is not inherited in CSS: reCAPTCHA hides bframe wrappers with opacity: 0 on a parent <div>.
+  // Check nearest ancestors up to 8 levels.
+  const checkAncestors = ancestors.slice(-8).reverse();
+  for (const ancId of checkAncestors) {
+    if (!(await isNodeStyleVisible(exec, ancId))) return null;
   }
   return { x, y, w, h };
 }
@@ -124,36 +151,36 @@ export async function detectGate(exec: CdpExec, href: string): Promise<GateDetec
   } | null;
   if (!doc?.root) return { state: "clear" };
 
-  const captchaCandidates: Array<{ nodeId: number; kind: string; minW: number; minH: number }> = [];
-  const boxCandidates: Array<{ nodeId: number; kind: string }> = [];
+  const captchaCandidates: Array<{ nodeId: number; ancestors: number[]; kind: string; minW: number; minH: number }> = [];
+  const boxCandidates: Array<{ nodeId: number; ancestors: number[]; kind: string }> = [];
 
-  walk(doc.root, (n) => {
+  walk(doc.root, [], (n, ancestors) => {
     const tag = (n.nodeName ?? "").toUpperCase();
     if (tag === "IFRAME") {
       const src = attr(n, "src");
       if (!src) return;
       for (const rule of CAPTCHA_IFRAMES) {
         if (rule.re.test(src)) {
-          captchaCandidates.push({ nodeId: n.nodeId, kind: rule.kind, minW: 40, minH: 40 });
+          captchaCandidates.push({ nodeId: n.nodeId, ancestors, kind: rule.kind, minW: 40, minH: 40 });
           return;
         }
       }
       for (const rule of BOX_IFRAMES) {
         if (rule.re.test(src)) {
-          boxCandidates.push({ nodeId: n.nodeId, kind: rule.kind });
+          boxCandidates.push({ nodeId: n.nodeId, ancestors, kind: rule.kind });
           return;
         }
       }
       return;
     }
     if (tag === "DIV" && attr(n, "id").toLowerCase() === "px-captcha") {
-      captchaCandidates.push({ nodeId: n.nodeId, kind: "perimeterx", minW: 40, minH: 20 });
+      captchaCandidates.push({ nodeId: n.nodeId, ancestors, kind: "perimeterx", minW: 40, minH: 20 });
       return;
     }
     if (tag === "IMG") {
       const sig = `${attr(n, "src")} ${attr(n, "alt")} ${attr(n, "id")} ${attr(n, "class")}`;
       if (/captcha/i.test(sig)) {
-        captchaCandidates.push({ nodeId: n.nodeId, kind: "image-captcha", minW: 40, minH: 20 });
+        captchaCandidates.push({ nodeId: n.nodeId, ancestors, kind: "image-captcha", minW: 40, minH: 20 });
       }
       return;
     }
@@ -162,7 +189,7 @@ export async function detectGate(exec: CdpExec, href: string): Promise<GateDetec
       if (type !== "hidden" && type !== "checkbox" && type !== "submit" && type !== "button") {
         const sig = `${attr(n, "name")} ${attr(n, "id")} ${attr(n, "placeholder")}`;
         if (/captcha/i.test(sig)) {
-          captchaCandidates.push({ nodeId: n.nodeId, kind: "text-captcha", minW: 40, minH: 15 });
+          captchaCandidates.push({ nodeId: n.nodeId, ancestors, kind: "text-captcha", minW: 40, minH: 15 });
         }
       }
     }
@@ -170,14 +197,14 @@ export async function detectGate(exec: CdpExec, href: string): Promise<GateDetec
 
   // Always check real captchas FIRST so we stop immediately instead of clicking anything.
   for (const cand of captchaCandidates) {
-    if (await visibleBox(exec, cand.nodeId, cand.minW, cand.minH)) {
+    if (await visibleBox(exec, cand.nodeId, cand.ancestors, cand.minW, cand.minH)) {
       return { state: "captcha", kind: cand.kind };
     }
   }
 
   for (const cand of boxCandidates) {
-    const box = await visibleBox(exec, cand.nodeId, 20, 20);
-    if (box) return { state: "box", kind: cand.kind, box };
+    const box = await visibleBox(exec, cand.nodeId, cand.ancestors, 20, 20);
+    if (box) return { state: "box", kind: cand.kind, nodeId: cand.nodeId, box };
   }
 
   return { state: "clear" };
@@ -189,6 +216,41 @@ export function boxClickPoint(box: Rect): { x: number; y: number } {
     x: box.x + Math.min(30, box.w / 2) + (Math.random() * 6 - 3),
     y: box.y + box.h / 2 + (Math.random() * 4 - 2),
   };
+}
+
+/**
+ * Scroll a verification box iframe into the viewport, re-read its fresh viewport coordinates,
+ * and dispatch a left click on the checkbox. Returns false if the node disappeared.
+ */
+export async function scrollAndClickBox(
+  exec: CdpExec,
+  nodeId: number,
+  fallbackBox: Rect,
+  beforeMouse?: (params: Record<string, unknown>) => Promise<void>,
+): Promise<boolean> {
+  await exec("DOM.scrollIntoViewIfNeeded", { nodeId }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 150));
+  const fresh = (await exec("DOM.getBoxModel", { nodeId }).catch(() => null)) as {
+    model?: { content?: number[] };
+  } | null;
+  const q = fresh?.model?.content;
+  const box: Rect =
+    q && q.length >= 6 && q[4] - q[0] >= 20 && q[5] - q[1] >= 20
+      ? { x: q[0], y: q[1], w: q[4] - q[0], h: q[5] - q[1] }
+      : fallbackBox;
+  if (box.x + box.w <= 0 || box.y + box.h <= 0) return false;
+  const { x, y } = boxClickPoint(box);
+  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"] as const) {
+    const params: Record<string, unknown> = {
+      type,
+      x,
+      y,
+      ...(type === "mouseMoved" ? {} : { button: "left", clickCount: 1 }),
+    };
+    if (beforeMouse) await beforeMouse(params);
+    await exec("Input.dispatchMouseEvent", params);
+  }
+  return true;
 }
 
 async function hasSolvedToken(page: Page): Promise<boolean> {
@@ -264,11 +326,9 @@ export async function watchBoxGate(
             reason: `box (${state.kind}) still present after ${clicks} clicks`,
           };
         }
-        const { x, y } = boxClickPoint(state.box);
-        await exec("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-        await exec("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-        await exec("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
-        clicks++;
+        if (await scrollAndClickBox(exec, state.nodeId, state.box)) {
+          clicks++;
+        }
         nextClickAt = Date.now() + clickCooldownMs;
       }
     } else if (!isChallengeTitle) {

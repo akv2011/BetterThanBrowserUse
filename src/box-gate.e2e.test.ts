@@ -87,6 +87,29 @@ const server = http.createServer((req, res) => {
       <input type="text" name="captcha_code" placeholder="Enter captcha" style="width:160px;height:28px">`,
     );
   }
+  if (url === "/spa-below-fold") {
+    // Models BambooHR/Ashby: page loads clean with an "Apply" button; clicking it dynamically mounts a
+    // reCAPTCHA anchor 2000px below the fold AND a hidden bframe inside an opacity:0 parent wrapper at y=1.
+    return void res.writeHead(200, { "Content-Type": "text/html" }).end(
+      `<title>Career Page</title>
+      <button id="apply" style="width:180px;height:40px">Apply for This Job</button>
+      <div id="mount"></div>
+      <script>
+        window.__boxClicks = 0;
+        document.getElementById("apply").onclick = () => {
+          document.getElementById("mount").innerHTML =
+            '<div style="height:2000px">long form fields</div>' +
+            '<iframe id="anchor" src="http://127.0.0.1:${port}/google.com/recaptcha/api2/anchor?k=spa" style="width:304px;height:78px;border:0"></iframe>' +
+            '<div style="opacity:0;position:fixed;top:1px;left:1px;pointer-events:none">' +
+              '<iframe id="hidden-bframe" src="http://127.0.0.1:${port}/google.com/recaptcha/api2/bframe?k=spa" style="width:320px;height:400px;border:0;visibility:visible;opacity:1"></iframe>' +
+            '</div>';
+        };
+        addEventListener("message", (e) => {
+          if (e.data === "show-bframe") window.__boxClicks++;
+        });
+      </script>`,
+    );
+  }
   res.writeHead(404).end("not found");
 });
 
@@ -223,6 +246,32 @@ describe("automatic bridge box-gate (any bridge client, zero caller changes)", (
         .toBe("captcha");
       const gate = (await cdp.send("Bridge.gateStatus" as "Browser.getVersion")) as Record<string, unknown>;
       expect(gate).toMatchObject({ status: "captcha", kind: "image-captcha", clicks: 0 });
+      await page.close();
+    } finally {
+      await browser.close();
+    }
+  }, 30_000);
+
+  it("scrolls and clicks a dynamically mounted SPA checkbox below the fold, ignoring an opacity:0 hidden bframe", async () => {
+    const browser = await chromium.connectOverCDP(`ws://127.0.0.1:${daemon.port}/cdp/pw-box?client=auto-spa`);
+    try {
+      const page = await browser.contexts()[0].newPage();
+      const cdp = await page.context().newCDPSession(page);
+      await page.goto(`http://127.0.0.1:${port}/spa-below-fold`);
+      // Let the initial load auto-box pass finish while the page is still clean.
+      await page.waitForTimeout(800);
+      // Clicking Apply mounts the reCAPTCHA iframe 2000px down + an opacity:0 hidden bframe, with no navigation.
+      await page.click("#apply");
+      await expect
+        .poll(async () => page.evaluate(() => (window as unknown as { __boxClicks: number }).__boxClicks), {
+          timeout: 10_000,
+        })
+        .toBe(1);
+      const gate = (await cdp.send("Bridge.gateStatus" as "Browser.getVersion")) as Record<string, unknown>;
+      expect(gate).toMatchObject({ status: "ok", kind: "recaptcha-box", clicks: 1 });
+      // Wait past one cooldown to verify it never double-clicks / unchecks the embedded checkbox.
+      await page.waitForTimeout(2_000);
+      expect(await page.evaluate(() => (window as unknown as { __boxClicks: number }).__boxClicks)).toBe(1);
       await page.close();
     } finally {
       await browser.close();
